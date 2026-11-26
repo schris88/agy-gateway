@@ -7,7 +7,8 @@ const fs = require('fs');
 const logger = require('./src/logger');
 const config = require('./src/config');
 const { startWebServer } = require('./src/webServer');
-const { startWhatsAppGateway } = require('./src/gateway');
+const { startWhatsAppGateway, shutdownGateway } = require('./src/gateway');
+const { cancelAllTasks } = require('./src/agyRunner');
 
 async function main() {
   console.log(`
@@ -20,7 +21,11 @@ async function main() {
   logger.info(`AGY Binary Path: ${config.agyBinPath}`);
   logger.info(`Auth Storage Dir: ${config.authDir}`);
   logger.info(`Self Chat Enabled: ${config.whatsappAllowSelf}`);
-  logger.info(`Allowed Numbers: ${config.whatsappAllowedNumbers.join(', ')}`);
+  logger.info(`Allowed Numbers: ${config.whatsappAllowedNumbers.join(', ') || '<self-chat only>'}`);
+
+  if (process.argv.includes('--show-qr')) {
+    logger.info('QR display requested: if unpaired, QR will appear here and on the web dashboard (use --clean-auth to force re-pairing).');
+  }
 
   // Verify AGY binary
   if (!fs.existsSync(config.agyBinPath) && config.agyBinPath !== 'agy') {
@@ -43,23 +48,28 @@ async function main() {
   await startWhatsAppGateway();
 }
 
-// Global Unhandled Rejection / Exception Handlers to keep process alive 24/7
+function gracefulShutdown(signal) {
+  logger.info(`Received ${signal}. Shutting down gateway gracefully...`);
+  try {
+    cancelAllTasks();
+    shutdownGateway();
+  } catch (e) {
+    logger.warn(`Error during graceful shutdown: ${e.message}`);
+  }
+  process.exit(0);
+}
+
+// Global Unhandled Exception / Rejection Handlers
 process.on('uncaughtException', (err) => {
-  logger.error({ err }, 'Uncaught Exception in Gateway Daemon');
+  logger.error({ err }, 'Fatal Uncaught Exception in Gateway Daemon — exiting for clean restart');
+  setTimeout(() => process.exit(1), 500).unref();
 });
 
-process.on('unhandledRejection', (reason, promise) => {
+process.on('unhandledRejection', (reason) => {
   logger.error({ reason }, 'Unhandled Rejection in Gateway Daemon');
 });
 
-process.on('SIGINT', () => {
-  logger.info('Received SIGINT. Shutting down gateway gracefully...');
-  process.exit(0);
-});
-
-process.on('SIGTERM', () => {
-  logger.info('Received SIGTERM. Shutting down gateway gracefully...');
-  process.exit(0);
-});
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 
 main();

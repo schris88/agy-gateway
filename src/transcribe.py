@@ -1,22 +1,11 @@
 #!/usr/bin/env python3
 import sys
 import os
-import subprocess
 
-def ensure_dependencies():
-    try:
-        import speech_recognition
-    except ImportError:
-        try:
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "SpeechRecognition", "--break-system-packages", "--user"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
 
 def transcribe(audio_path):
     if not os.path.exists(audio_path):
         return None
-
-    ensure_dependencies()
 
     # 1. Fast Free SpeechRecognition engine (Google Web Speech API - free & fast, no keys required)
     try:
@@ -26,7 +15,7 @@ def transcribe(audio_path):
         r.operation_timeout = 8
         with sr.AudioFile(audio_path) as source:
             audio_data = r.record(source)
-        
+
         # Try German first
         try:
             text = r.recognize_google(audio_data, language="de-DE")
@@ -56,6 +45,7 @@ def transcribe(audio_path):
         pass
 
     return None
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:

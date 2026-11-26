@@ -1,28 +1,33 @@
 const path = require('path');
 const fs = require('fs');
-const execSync = require('child_process').execSync;
+const os = require('os');
+const { execSync } = require('child_process');
 require('dotenv').config();
 
 function findAgyBinary() {
   if (process.env.AGY_BIN_PATH && fs.existsSync(process.env.AGY_BIN_PATH)) {
     return process.env.AGY_BIN_PATH;
   }
-  const defaultMacPath = path.join(process.env.HOME || '', '.local/bin/agy');
-  if (fs.existsSync(defaultMacPath)) {
-    return defaultMacPath;
+  const defaultLocalPath = path.join(os.homedir(), '.local/bin/agy');
+  if (fs.existsSync(defaultLocalPath)) {
+    return defaultLocalPath;
   }
   try {
-    const whichPath = execSync('which agy', { encoding: 'utf-8' }).trim();
-    if (whichPath && fs.existsSync(whichPath)) {
-      return whichPath;
+    const lookupCmd = process.platform === 'win32' ? 'where agy' : 'which agy';
+    const resolved = execSync(lookupCmd, { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] })
+      .split(/\r?\n/)[0]
+      .trim();
+    if (resolved && fs.existsSync(resolved)) {
+      return resolved;
     }
   } catch (e) {
-    // Ignore error if which fails
+    // Ignore error if lookup fails
   }
   return 'agy'; // Fallback to PATH
 }
 
-const allowedNumbersRaw = process.env.WHATSAPP_ALLOWED_NUMBERS || '';
+const allowedNumbersRaw = (process.env.WHATSAPP_ALLOWED_NUMBERS || '').trim();
+const parsedProgressInterval = parseInt(process.env.PROGRESS_INTERVAL_MS || '4000', 10);
 
 const config = {
   agyBinPath: findAgyBinary(),
@@ -34,10 +39,15 @@ const config = {
         .split(',')
         .map(n => n.trim().replace(/[^0-9*]/g, ''))
         .filter(Boolean),
-  port: parseInt(process.env.PORT || '3000', 10),
+  port: parseInt(process.env.PORT || '3000', 10) || 3000,
+  webHost: (process.env.WEB_HOST || '0.0.0.0').trim(),
+  dashboardToken: (process.env.DASHBOARD_TOKEN || '').trim(),
   authDir: path.resolve(process.env.AUTH_DIR || './auth_info_baileys'),
   workspaceDir: path.resolve(process.env.WORKSPACE_DIR || process.cwd()),
-  progressIntervalMs: parseInt(process.env.PROGRESS_INTERVAL_MS || '4000', 10),
+  tmpDir: path.resolve(process.env.TMP_DIR || os.tmpdir()),
+  obsidianMemoryPath: (process.env.OBSIDIAN_MEMORY_PATH || '').trim(),
+  obsidianVaultDir: (process.env.OBSIDIAN_VAULT_DIR || '').trim(),
+  progressIntervalMs: Math.max(1000, Number.isFinite(parsedProgressInterval) ? parsedProgressInterval : 4000),
   maxMessageLength: 4000,
 };
 

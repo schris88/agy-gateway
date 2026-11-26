@@ -31,24 +31,25 @@ fi
 if [ ! -f ".env" ]; then
     echo ""
     echo "🔒 Security Configuration:"
-    read -p "Enter allowed phone numbers (comma-separated, e.g. 4917643318140, or press Enter for Self-Chat/All): " USER_NUM
-    ALLOWED="${USER_NUM:-*}"
+    read -p "Enter allowed external phone numbers (comma-separated, e.g. 4917643318140, or press Enter for Self-Chat only — avoid '*' unless intentionally public): " USER_NUM
+    ALLOWED="${USER_NUM:-}"
     cat <<EOF > .env
 AGY_BIN_PATH=$HOME/.local/bin/agy
 WHATSAPP_ALLOW_SELF=true
+WHATSAPP_ALLOW_GROUPS=false
 WHATSAPP_ALLOWED_NUMBERS=${ALLOWED}
 PORT=3000
 AUTH_DIR=./auth_info_baileys
 LOG_LEVEL=info
 EOF
-    echo "✅ Created .env with WHATSAPP_ALLOWED_NUMBERS=${ALLOWED}"
+    echo "✅ Created .env with WHATSAPP_ALLOWED_NUMBERS=${ALLOWED:-<self-chat only>}"
 fi
 
 # 5. Link CLI binary globally
 echo "🔗 Linking agy-gateway CLI command..."
 sudo npm link || npm link
 
-# 5. Systemd Service setup (Linux only)
+# 6. Systemd Service setup (Linux only)
 if [ -d "/etc/systemd/system" ]; then
     echo "⚙️ Configuring systemd service for 24/7 background operation..."
     SERVICE_PATH="/etc/systemd/system/agy-gateway.service"

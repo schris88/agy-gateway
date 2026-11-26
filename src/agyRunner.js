@@ -1,10 +1,27 @@
 const { spawn } = require('child_process');
+const path = require('path');
 const readline = require('readline');
 const logger = require('./logger');
 const config = require('./config');
 
 // Store running tasks by WhatsApp chat JID
 const activeTasks = new Map();
+const MAX_STDERR_CHARS = 16384;
+
+function killProcessTree(child, signal) {
+  if (!child || !child.pid) return;
+  if (process.platform !== 'win32') {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch (e) {
+      // Fallback to direct child signal if process group no longer exists
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch (e) {}
+}
 
 /**
  * Spawns an AGY execution task.
@@ -49,7 +66,8 @@ function startTask(jid, prompt, options = {}, onProgress, onComplete, onError, o
 
   const child = spawn(config.agyBinPath, args, {
     cwd: config.workspaceDir,
-    env: process.env
+    env: process.env,
+    detached: process.platform !== 'win32'
   });
 
   const taskState = {
@@ -62,6 +80,7 @@ function startTask(jid, prompt, options = {}, onProgress, onComplete, onError, o
     lastStatusText: '',
     fullText: '',
     cancelled: false,
+    exited: false,
     onCancel: onCancel || options.onCancel
   };
 
@@ -85,22 +104,29 @@ function startTask(jid, prompt, options = {}, onProgress, onComplete, onError, o
   let stderrOutput = '';
   child.stderr.on('data', (data) => {
     stderrOutput += data.toString();
+    if (stderrOutput.length > MAX_STDERR_CHARS) {
+      stderrOutput = stderrOutput.slice(-MAX_STDERR_CHARS);
+    }
   });
 
   child.on('close', (code) => {
-    activeTasks.delete(jid);
+    taskState.exited = true;
+    rl.close();
+    // Guard against deleting a newer task started after cancelTask()
+    if (activeTasks.get(jid) === taskState) {
+      activeTasks.delete(jid);
+    }
 
     if (taskState.cancelled) {
       logger.info(`Task for ${jid} was cancelled by user.`);
       return;
     }
 
-
     if (code === 0 && taskState.fullText) {
-      let finalAnswer = taskState.fullText.trim();
+      const finalAnswer = taskState.fullText.trim();
       onComplete(finalAnswer, taskState.conversationId, { tokenUsage: taskState.tokenUsage });
     } else if (code === 0 && !taskState.fullText) {
-      onComplete("✅ Task finished with no text output.", taskState.conversationId, { tokenUsage: taskState.tokenUsage });
+      onComplete('✅ Task finished with no text output.', taskState.conversationId, { tokenUsage: taskState.tokenUsage });
     } else {
       logger.error(`AGY process exited with code ${code}: ${stderrOutput}`);
       onError(new Error(`AGY process exited with code ${code}. ${stderrOutput.slice(-200)}`));
@@ -108,7 +134,11 @@ function startTask(jid, prompt, options = {}, onProgress, onComplete, onError, o
   });
 
   child.on('error', (err) => {
-    activeTasks.delete(jid);
+    taskState.exited = true;
+    rl.close();
+    if (activeTasks.get(jid) === taskState) {
+      activeTasks.delete(jid);
+    }
     if (taskState.cancelled) return;
     logger.error({ err }, `Failed to start AGY binary for ${jid}`);
     onError(err);
@@ -158,19 +188,22 @@ function formatHumanReadableProgress(toolName, params = {}) {
       const shortCmd = cmd.split('\n')[0].slice(0, 40);
       return `💻 Führe Befehl aus: ${shortCmd}`;
     }
+    case 'read_file':
     case 'view_file': {
-      const p = clean(params.AbsolutePath) || clean(params.TargetFile);
-      const file = p ? p.split('/').pop() : 'Datei';
+      const p = clean(params.Path) || clean(params.AbsolutePath) || clean(params.TargetFile);
+      const file = p ? path.basename(p) : 'Datei';
       return `📄 Lese Datei ${file}`;
     }
+    case 'edit_file':
     case 'replace_file_content': {
-      const p = clean(params.TargetFile) || clean(params.AbsolutePath);
-      const file = p ? p.split('/').pop() : 'Datei';
+      const p = clean(params.Path) || clean(params.TargetFile) || clean(params.AbsolutePath);
+      const file = p ? path.basename(p) : 'Datei';
       return `✏️ Bearbeite Datei ${file}`;
     }
+    case 'write_file':
     case 'write_to_file': {
-      const p = clean(params.TargetFile) || clean(params.AbsolutePath);
-      const file = p ? p.split('/').pop() : 'Datei';
+      const p = clean(params.Path) || clean(params.TargetFile) || clean(params.AbsolutePath);
+      const file = p ? path.basename(p) : 'Datei';
       return `📝 Erstelle Datei ${file}`;
     }
     case 'search_web': {
@@ -196,8 +229,12 @@ function formatHumanReadableProgress(toolName, params = {}) {
     }
     case 'list_dir': {
       const dir = clean(params.DirectoryPath);
-      const dirName = dir ? dir.split('/').pop() || dir : 'Verzeichnis';
+      const dirName = dir ? path.basename(dir) || dir : 'Verzeichnis';
       return `📂 Lese Verzeichnis ${dirName}`;
+    }
+    case 'invoke_subagent': {
+      const role = clean(params.Role) || clean(params.TypeName) || 'Subagent';
+      return `🤖 Starte Subagent (${role})`;
     }
     case 'manage_task': {
       const act = clean(params.Action);
@@ -258,6 +295,9 @@ function cancelTask(jid) {
   }
 
   task.cancelled = true;
+  if (activeTasks.get(jid) === task) {
+    activeTasks.delete(jid);
+  }
 
   if (typeof task.onCancel === 'function') {
     try {
@@ -267,19 +307,23 @@ function cancelTask(jid) {
     }
   }
 
-  if (task.child) {
+  if (task.child && !task.exited) {
     logger.info(`Killing process ${task.child.pid} for chat ${jid}`);
-    task.child.kill('SIGTERM');
-    setTimeout(() => {
-      if (task.child && !task.child.killed) {
-        try {
-          task.child.kill('SIGKILL');
-        } catch (e) {}
+    killProcessTree(task.child, 'SIGTERM');
+    const killTimer = setTimeout(() => {
+      if (!task.exited) {
+        killProcessTree(task.child, 'SIGKILL');
       }
     }, 2000);
+    killTimer.unref?.();
   }
-  activeTasks.delete(jid);
   return true;
+}
+
+function cancelAllTasks() {
+  for (const jid of Array.from(activeTasks.keys())) {
+    cancelTask(jid);
+  }
 }
 
 /**
@@ -317,6 +361,7 @@ function getAllActiveTasks() {
 module.exports = {
   startTask,
   cancelTask,
+  cancelAllTasks,
   isTaskRunning,
   getActiveTask,
   getAllActiveTasks

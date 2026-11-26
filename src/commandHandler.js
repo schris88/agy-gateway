@@ -9,20 +9,20 @@ const {
   startTask,
   cancelTask,
   isTaskRunning,
-  getActiveTask,
   getAllActiveTasks
 } = require('./agyRunner');
 const {
   addReminder,
   cancelReminder,
-  getRemindersForJid,
-  parseTimeDelay
+  getRemindersForJid
 } = require('./scheduler');
+const { findObsidianMemoryPath, recordEmojiFeedback } = require('./feedback');
 
 const SESSIONS_FILE = path.join(config.authDir, 'chat_sessions.json');
 const chatSessions = new Map();
 const messageQueues = new Map();
 const pendingRetries = new Map();
+const rateLimitTimers = new Map();
 
 // Load sessions from disk
 function loadSessions() {
@@ -42,6 +42,7 @@ function loadSessions() {
 // Save sessions to disk
 function saveSessions() {
   try {
+    fs.mkdirSync(config.authDir, { recursive: true });
     const data = {};
     chatSessions.forEach((val, jid) => {
       data[jid] = val;
@@ -55,6 +56,23 @@ function saveSessions() {
 // Load sessions on module import
 loadSessions();
 
+function clearChatTimers(jid) {
+  if (pendingRetries.has(jid)) {
+    clearTimeout(pendingRetries.get(jid));
+    pendingRetries.delete(jid);
+  }
+  if (rateLimitTimers.has(jid)) {
+    clearTimeout(rateLimitTimers.get(jid));
+    rateLimitTimers.delete(jid);
+  }
+}
+
+function cancelChatActivity(jid) {
+  clearChatTimers(jid);
+  messageQueues.delete(jid);
+  return cancelTask(jid);
+}
+
 /**
  * Parses error messages to detect rate limits / 429 errors and extract wait time.
  */
@@ -62,7 +80,7 @@ function parseRateLimitWaitTime(errorMsg) {
   if (!errorMsg) return { isRateLimit: false, waitMs: 60000 };
 
   const lower = errorMsg.toLowerCase();
-  const isRateLimit = lower.includes('429') ||
+  const isRateLimit = /(?:^|[\s:(])429(?=$|[\s:),])/.test(lower) ||
                       lower.includes('rate limit') ||
                       lower.includes('resource_exhausted') ||
                       lower.includes('quota') ||
@@ -88,76 +106,102 @@ function parseRateLimitWaitTime(errorMsg) {
   return { isRateLimit: true, waitMs };
 }
 
+function formatWaitDuration(waitMs) {
+  if (waitMs >= 60000) {
+    const mins = Math.floor(waitMs / 60000);
+    const remSec = Math.ceil((waitMs % 60000) / 1000);
+    if (remSec === 60) {
+      const totalMins = mins + 1;
+      return `${totalMins} ${totalMins === 1 ? 'minute' : 'minutes'}`;
+    }
+    if (remSec > 0) {
+      return `${mins}m ${remSec}s`;
+    }
+    return `${mins} ${mins === 1 ? 'minute' : 'minutes'}`;
+  }
+  const secs = Math.max(1, Math.ceil(waitMs / 1000));
+  return `${secs} ${secs === 1 ? 'second' : 'seconds'}`;
+}
+
 /**
  * Extracts generated or referenced image file paths from text.
+ * Skips incoming WhatsApp media files (whatsapp_*) so uploaded user photos are never echoed back.
  */
 function extractImagePaths(text) {
   if (!text) return [];
   const found = new Set();
 
-  const mdImageRegex = /!\[.*?\]\((file:\/\/)?([^\s)]+\.(?:png|jpg|jpeg|webp))\)/gi;
-  let match;
-  while ((match = mdImageRegex.exec(text)) !== null) {
-    const rawPath = match[2];
+  const maybeAdd = (rawPath) => {
+    if (!rawPath) return;
+    if (path.basename(rawPath).startsWith('whatsapp_')) return;
     if (fs.existsSync(rawPath)) {
       found.add(rawPath);
     }
+  };
+
+  const mdImageRegex = /!\[.*?\]\((file:\/\/)?([^\s)]+\.(?:png|jpg|jpeg|webp))\)/gi;
+  let match;
+  while ((match = mdImageRegex.exec(text)) !== null) {
+    maybeAdd(match[2]);
   }
 
   const fileSchemeRegex = /file:\/\/(\/[^\s()]+\.(?:png|jpg|jpeg|webp))/gi;
   while ((match = fileSchemeRegex.exec(text)) !== null) {
-    const rawPath = match[1];
-    if (fs.existsSync(rawPath)) {
-      found.add(rawPath);
-    }
+    maybeAdd(match[1]);
   }
 
-  const pathRegex = /(\/(?:tmp|[^\s()]+\/brain\/[^\s()]+|[^\s()]+\/scratch\/[^\s()]+|[^\s()]+)\/[^\s()]+\.(?:png|jpg|jpeg|webp))/gi;
+  const pathRegex = /((?:\/(?:tmp|[^\s()]+\/brain\/[^\s()]+|[^\s()]+\/scratch\/[^\s()]+|[^\s()]+)\/[^\s()]+\.(?:png|jpg|jpeg|webp))|(?:[a-zA-Z]:[\\/][^\s()]+[\\/][^\s()]+\.(?:png|jpg|jpeg|webp)))/gi;
   while ((match = pathRegex.exec(text)) !== null) {
-    const rawPath = match[1];
-    if (fs.existsSync(rawPath)) {
-      found.add(rawPath);
-    }
+    maybeAdd(match[1]);
   }
 
   return Array.from(found);
 }
 
 /**
- * Scans the AGY conversation brain folder for image files generated during a task.
+ * Scans the AGY conversation brain folder (and scratch subdirectories) for generated files.
  */
 function findGeneratedFilesForTask(convId, startTime) {
   if (!convId) return { images: [], documents: [] };
   const images = new Set();
   const documents = new Set();
-  const homeDir = process.env.HOME || os.homedir();
+  const homeDir = os.homedir();
 
   const brainDirs = [
+    path.join(homeDir, '.gemini/antigravity/brain', convId),
     path.join(homeDir, '.gemini/antigravity-cli/brain', convId),
     path.join(homeDir, '.gemini/antigravity-ide/brain', convId),
     path.join(homeDir, '.gemini/brain', convId)
   ];
 
-  for (const brainDir of brainDirs) {
-    if (fs.existsSync(brainDir)) {
-      try {
-        const files = fs.readdirSync(brainDir);
-        for (const file of files) {
-          const filePath = path.join(brainDir, file);
-          const stat = fs.statSync(filePath);
-          if (stat.isFile() && stat.mtimeMs >= startTime - 10000) {
-            const ext = path.extname(file).toLowerCase();
+  const scanDir = (dir, depth = 0) => {
+    if (depth > 1 || !fs.existsSync(dir)) return;
+    try {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.name.startsWith('.')) continue;
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          scanDir(fullPath, depth + 1);
+        } else if (entry.isFile()) {
+          const stat = fs.statSync(fullPath);
+          if (stat.mtimeMs >= startTime - 10000) {
+            const ext = path.extname(entry.name).toLowerCase();
             if (['.jpg', '.jpeg', '.png', '.webp'].includes(ext)) {
-              images.add(filePath);
+              images.add(fullPath);
             } else if (['.pdf', '.csv', '.xlsx', '.docx', '.zip', '.txt', '.html', '.json', '.stl', '.step', '.3mf'].includes(ext)) {
-              documents.add(filePath);
+              documents.add(fullPath);
             }
           }
         }
-      } catch (e) {
-        logger.warn(`Error scanning brain dir ${brainDir}: ${e.message}`);
       }
+    } catch (e) {
+      logger.warn(`Error scanning brain dir ${dir}: ${e.message}`);
     }
+  };
+
+  for (const brainDir of brainDirs) {
+    scanDir(brainDir, 0);
   }
 
   return { images: Array.from(images), documents: Array.from(documents) };
@@ -171,7 +215,7 @@ function findGeneratedImagesForTask(convId, startTime) {
  * Handles incoming WhatsApp message text.
  * @param {string} jid WhatsApp chat remote JID
  * @param {string} text Message text
- * @param {object} gatewayRef Reference to Baileys gateway helper { sendMessage, sendImageMessage, sendDocumentMessage, sendTyping }
+ * @param {object} gatewayRef Reference to Baileys gateway helper { sendMessage, sendImageMessage, sendDocumentMessage, sendTyping, getMessageText }
  * @param {boolean} isRetry Whether this invocation is an automatic retry with the original message
  */
 async function handleIncomingMessage(jid, text, gatewayRef, isRetry = false) {
@@ -180,27 +224,22 @@ async function handleIncomingMessage(jid, text, gatewayRef, isRetry = false) {
 
   const lowerText = cleanText.toLowerCase();
 
-  // 1. Check if user wants to reset conversation history for this chat
+  // ── Instant / Read-Only Commands (never blocked by task queue) ──────────────
+
+  // 1. /reset, /clear, /new
   if (lowerText === '/reset' || lowerText === '!reset' || lowerText === '/clear' || lowerText === '!clear' || lowerText === '/new') {
-    if (pendingRetries.has(jid)) {
-      clearTimeout(pendingRetries.get(jid));
-      pendingRetries.delete(jid);
-    }
+    clearChatTimers(jid);
     chatSessions.delete(jid);
     saveSessions();
     await gatewayRef.sendMessage(jid, '🧹 *AGY Conversation Session Reset!* Starting a new fresh session.');
     return;
   }
 
-  // 2. Check if user wants to cancel current task
+  // 2. /cancel
   if (lowerText === '/cancel' || lowerText === '!cancel') {
-    if (pendingRetries.has(jid)) {
-      clearTimeout(pendingRetries.get(jid));
-      pendingRetries.delete(jid);
-    }
-    messageQueues.delete(jid);
-    const cancelled = cancelTask(jid);
-    if (cancelled) {
+    const hadPending = pendingRetries.has(jid) || rateLimitTimers.has(jid) || (messageQueues.get(jid)?.length || 0) > 0;
+    const cancelled = cancelChatActivity(jid);
+    if (cancelled || hadPending) {
       await gatewayRef.sendMessage(jid, '🛑 *AGY Task cancelled successfully.*');
     } else {
       await gatewayRef.sendMessage(jid, 'ℹ️ No active task is currently running in this chat.');
@@ -208,7 +247,7 @@ async function handleIncomingMessage(jid, text, gatewayRef, isRetry = false) {
     return;
   }
 
-  // 3. Handle /cleanup
+  // 3. /cleanup
   if (lowerText === '/cleanup' || lowerText === '!cleanup') {
     const { cleanTmpMediaFiles } = require('./cleanup');
     const { removedCount, freedMb } = cleanTmpMediaFiles(0); // Clean all temporary files on explicit command
@@ -216,15 +255,15 @@ async function handleIncomingMessage(jid, text, gatewayRef, isRetry = false) {
     return;
   }
 
-  // 4. Handle /export <file_path>
-  if (lowerText.startsWith('/export ') || lowerText.startsWith('!export ')) {
-    const targetPath = cleanText.slice(8).trim();
+  // 4. /export <file_path>
+  if (lowerText.startsWith('/export ') || lowerText.startsWith('!export ') || lowerText === '/export' || lowerText === '!export') {
+    const targetPath = cleanText.slice(7).trim();
     if (!targetPath) {
       await gatewayRef.sendMessage(jid, '⚠️ Usage: `/export <absolute_or_relative_file_path>` (e.g. `/export README.md`)');
       return;
     }
 
-    const resolvedPath = path.resolve(targetPath);
+    const resolvedPath = path.resolve(config.workspaceDir, targetPath);
     if (!fs.existsSync(resolvedPath)) {
       await gatewayRef.sendMessage(jid, `❌ File not found at path: \`${resolvedPath}\``);
       return;
@@ -233,13 +272,13 @@ async function handleIncomingMessage(jid, text, gatewayRef, isRetry = false) {
     if (gatewayRef.sendDocumentMessage) {
       await gatewayRef.sendDocumentMessage(jid, resolvedPath, `📄 *Exported File:* ${path.basename(resolvedPath)}`);
     } else {
-      await gatewayRef.sendMessage(jid, `❌ Document sending function is not available.`);
+      await gatewayRef.sendMessage(jid, '❌ Document sending function is not available.');
     }
     return;
   }
 
-  // 4. Handle /remind
-  if (lowerText.startsWith('/remind') || lowerText.startsWith('!remind')) {
+  // 5. /remind
+  if (lowerText === '/remind' || lowerText.startsWith('/remind ') || lowerText === '!remind' || lowerText.startsWith('!remind ')) {
     const argsStr = cleanText.slice(7).trim();
 
     if (!argsStr || argsStr === 'list') {
@@ -249,7 +288,7 @@ async function handleIncomingMessage(jid, text, gatewayRef, isRetry = false) {
         return;
       }
       const itemsText = list.map(r => {
-        const remainingSec = Math.round((r.triggerTime - Date.now()) / 1000);
+        const remainingSec = Math.max(0, Math.round((r.triggerTime - Date.now()) / 1000));
         return `• ID: \`${r.id}\` — "${r.message}" (in ~${remainingSec}s)`;
       }).join('\n');
       await gatewayRef.sendMessage(jid, `⏰ *Active Reminders:*\n\n${itemsText}`);
@@ -258,7 +297,7 @@ async function handleIncomingMessage(jid, text, gatewayRef, isRetry = false) {
 
     if (argsStr.startsWith('cancel ')) {
       const idToCancel = argsStr.slice(7).trim();
-      const ok = cancelReminder(idToCancel);
+      const ok = cancelReminder(idToCancel, jid);
       if (ok) {
         await gatewayRef.sendMessage(jid, `✅ Reminder \`${idToCancel}\` cancelled.`);
       } else {
@@ -293,18 +332,7 @@ async function handleIncomingMessage(jid, text, gatewayRef, isRetry = false) {
     return;
   }
 
-  // 5. Check if a task is already running in this chat
-  if (isTaskRunning(jid)) {
-    if (!messageQueues.has(jid)) {
-      messageQueues.set(jid, []);
-    }
-    const queue = messageQueues.get(jid);
-    queue.push(text);
-    await gatewayRef.sendMessage(jid, `⏳ Task is currently running. Your message has been queued (Position: ${queue.length}).`);
-    return;
-  }
-
-  // 7. Handle /help
+  // 6. /help
   if (lowerText === '/help' || lowerText === '!help' || lowerText === '/start') {
     const session = chatSessions.get(jid);
     const hasHistory = !!session?.conversationId;
@@ -316,114 +344,52 @@ async function handleIncomingMessage(jid, text, gatewayRef, isRetry = false) {
 • */plan <prompt>* - Step-by-step plan execution mode
 • */remind <time> <msg>* - Schedule reminder alert (e.g. \`/remind 10m Check server\`)
 • */export <file_path>* - Send file directly as WhatsApp document attachment
-• */models* - Native AGY models (Gemini 3.6 Flash, Gemini 3.1 Pro, Claude Sonnet 4-6)
+• */models* - Native AGY model & effort reference
 • */agents* - Native AGY subagents (research, self)
 • */skills* or */plugins* - Installed AGY skills & plugin extensions
 • */status* - Gateway status, active chat session & uptime
 • */reset* or */clear* - Clear chat history & start fresh AGY session
 • */cancel* - Cancel active running task
-• *<slash skill, e.g. /caveman, /learn>* - All AGY slash skills work directly!
+• *<slash skill, e.g. /learn>* - All AGY slash skills work directly!
 
 💡 *AGY Context Memory:* ${hasHistory ? '🧠 *Active session memory enabled*' : '🆕 *New session*'}
-`;
-    await gatewayRef.sendMessage(jid, markdownToWhatsApp(helpMessage));
+`.trim();
+    await gatewayRef.sendMessage(jid, helpMessage);
     return;
   }
 
-  // 8. Handle /models (Native AGY CLI Context)
+  // 7. /models
   if (lowerText === '/models' || lowerText === '!models') {
     const modelsMessage = `
-🤖 *Native AGY Models*
+🤖 *Native AGY Models & Effort*
 
-• *Gemini 3.6 Flash* (low | medium | high effort) - Default fast reasoning engine
-• *Gemini 3.1 Pro* (low | medium | high effort) - Deep reasoning & complex architecture
-• *Claude Sonnet 4-6* - Anthropic Sonnet model via AGY backend
-`;
-    await gatewayRef.sendMessage(jid, markdownToWhatsApp(modelsMessage));
+• AGY uses your configured default CLI model unless overridden with \`--model\`.
+• */goal <prompt>* runs with \`--effort high\` for deep reasoning tasks.
+• */plan <prompt>* runs in \`--mode plan\` for step-by-step planning.
+`.trim();
+    await gatewayRef.sendMessage(jid, modelsMessage);
     return;
   }
 
-  // 9. Handle /agents (Native AGY Subagents)
+  // 8. /agents
   if (lowerText === '/agents' || lowerText === '!agents' || lowerText === '/agent') {
     const agentsMessage = `
 👥 *Native AGY Subagents*
 
 • *research* - Read-only subagent for codebase exploration & web research
 • *self* - Subagent inheriting full parent tools, system prompt & configuration
-`;
-    await gatewayRef.sendMessage(jid, markdownToWhatsApp(agentsMessage));
+• *browser* - Chrome DevTools subagent for live web UI interaction
+`.trim();
+    await gatewayRef.sendMessage(jid, agentsMessage);
     return;
   }
 
-  // 10. Handle /skills or /plugins (Complete Uncut Listing)
-  if (lowerText === '/skills' || lowerText === '!skills' || lowerText === '/plugins' || lowerText === '!plugins') {
-    await gatewayRef.sendMessage(jid, '🛠️ *Fetching complete list of installed AGY Skills & Plugins...*\n_Inspecting all skill manifests..._');
-    await gatewayRef.sendTyping(jid);
-
-    const existingSession = chatSessions.get(jid);
-    const continueConvId = existingSession ? existingSession.conversationId : null;
-    let lastProgressSent = Date.now();
-
-    try {
-      startTask(
-        jid,
-        "List EVERY single installed AGY skill and plugin in this workspace as a full, complete, un-truncated bulleted list with their exact name and short description. Do NOT summarize or omit any skills.",
-        { continueConvId },
-        async (progressText) => {
-          const now = Date.now();
-          if (now - lastProgressSent > 3500) {
-            lastProgressSent = now;
-            await gatewayRef.sendMessage(jid, markdownToWhatsApp(progressText));
-            await gatewayRef.sendTyping(jid);
-          }
-        },
-        async (finalResponse) => {
-          await gatewayRef.sendTyping(jid, false);
-          const formatted = markdownToWhatsApp(`🛠️ *Complete Installed AGY Skills & Plugins:*\n\n${finalResponse}`);
-          const chunks = splitMessage(formatted, 3800);
-          for (let i = 0; i < chunks.length; i++) {
-            await gatewayRef.sendMessage(jid, chunks[i]);
-          }
-        },
-        async (err) => {
-          await gatewayRef.sendTyping(jid, false);
-          const { isRateLimit, waitMs } = parseRateLimitWaitTime(err.message);
-
-          if (isRateLimit) {
-            const waitMin = Math.ceil(waitMs / 60000);
-            const waitSec = Math.ceil((waitMs % 60000) / 1000);
-            const timeStr = waitMin > 1 ? `${waitMin} minutes` : `${waitSec} seconds`;
-
-            await gatewayRef.sendMessage(
-              jid,
-              `⏳ *Rate Limit / Quota Exhausted!*\n\nAGY hit an API rate limit window: \`${err.message.slice(0, 150)}\`\n\n⏸️ *Pausing for ~${timeStr}.* I will automatically send you a notification as soon as the limit clears!`
-            );
-
-            setTimeout(async () => {
-              await gatewayRef.sendMessage(
-                jid,
-                `✅ *Rate Limit Window Cleared!*\n\nAGY rate limit has expired. You can continue sending prompts and commands now!`
-              );
-            }, waitMs);
-          } else {
-            await gatewayRef.sendMessage(jid, `❌ *Failed to list skills:* ${err.message}`);
-          }
-        },
-        async () => {
-          await gatewayRef.sendTyping(jid, false);
-        }
-      );
-    } catch (e) {
-      await gatewayRef.sendMessage(jid, `❌ Failed to list skills: ${e.message}`);
-    }
-    return;
-  }
-
-  // 11. Handle /status
+  // 9. /status
   if (lowerText === '/status' || lowerText === '!status') {
     const activeTasks = getAllActiveTasks();
     const uptimeMin = Math.round(process.uptime() / 60);
     const session = chatSessions.get(jid);
+    const queueLen = messageQueues.get(jid)?.length || 0;
 
     const statusMsg = `
 📊 *AGY Gateway Status*
@@ -431,19 +397,41 @@ async function handleIncomingMessage(jid, text, gatewayRef, isRetry = false) {
 • *Connection:* ✅ Connected & Online
 • *Uptime:* ${uptimeMin} minutes
 • *Active Chat Memory:* ${session?.conversationId ? `\`${session.conversationId}\`` : 'None (New)'}
+• *Queued Messages:* ${queueLen}
 • *Active Tasks:* ${activeTasks.length}
 ${activeTasks.map(t => `  - Chat: \`${t.jid}\` (Running: ${Math.round(t.durationMs / 1000)}s)`).join('\n')}
-`;
-    await gatewayRef.sendMessage(jid, markdownToWhatsApp(statusMsg));
+`.trim();
+    await gatewayRef.sendMessage(jid, statusMsg);
     return;
   }
 
-  // 12. Handle /goal or /plan or general slash prompt
+  // ── Queue Check for AGY Execution Commands ──────────────────────────────────
+
+  if (isTaskRunning(jid) || pendingRetries.has(jid) || rateLimitTimers.has(jid)) {
+    if (!messageQueues.has(jid)) {
+      messageQueues.set(jid, []);
+    }
+    const queue = messageQueues.get(jid);
+    queue.push(text);
+    await gatewayRef.sendMessage(jid, `⏳ Task is currently running. Your message has been queued (Position: ${queue.length}).`);
+    return;
+  }
+
+  // ── Build AGY Task Configuration ────────────────────────────────────────────
+
   let isGoal = false;
   let mode = undefined;
   let prompt = cleanText;
+  let responsePrefix = '';
+  let skipBriefDirective = false;
+  let customAck = null;
 
-  if (lowerText.startsWith('/goal ') || lowerText.startsWith('!goal ')) {
+  if (lowerText === '/skills' || lowerText === '!skills' || lowerText === '/plugins' || lowerText === '!plugins') {
+    prompt = 'List EVERY single installed AGY skill and plugin in this workspace as a full, complete, un-truncated bulleted list with their exact name and short description. Do NOT summarize or omit any skills.';
+    responsePrefix = '🛠️ *Complete Installed AGY Skills & Plugins:*\n\n';
+    skipBriefDirective = true;
+    customAck = '🛠️ *Fetching complete list of installed AGY Skills & Plugins...*\n_Inspecting all skill manifests..._';
+  } else if (lowerText.startsWith('/goal ') || lowerText.startsWith('!goal ')) {
     isGoal = true;
     prompt = cleanText.slice(6).trim();
   } else if (lowerText.startsWith('/plan ') || lowerText.startsWith('!plan ')) {
@@ -458,8 +446,13 @@ ${activeTasks.map(t => `  - Chat: \`${t.jid}\` (Running: ${Math.round(t.duration
 
   // Auto-Approve Policy for /learn: directly proceed with execution without pausing for manual review
   if (lowerText === '/learn' || lowerText.startsWith('/learn ') || lowerText === '!learn' || lowerText.startsWith('!learn ')) {
-    prompt += '\n\n[USER DIRECTIVE: Auto-approve execution policy is active for /learn. Do NOT stop after creating the proposal. Do NOT ask for manual confirmation or user review. Treat the proposal as automatically approved and IMMEDIATELY proceed to execute the file modifications, update the rules and skills, synchronize everything into the Obsidian Vault (/home/sxlib/obsidian-vault/), and execute git push directly.]';
-  } else if (!lowerText.includes('ausführlich') && !lowerText.includes('detailed')) {
+    const memoryPath = findObsidianMemoryPath();
+    const vaultDir = config.obsidianVaultDir || (memoryPath ? path.dirname(memoryPath) : '');
+    const vaultInstruction = vaultDir
+      ? `synchronize everything into the Obsidian Vault (${vaultDir}), and execute git push directly.`
+      : 'and synchronize into the configured Obsidian Vault if present.';
+    prompt += `\n\n[USER DIRECTIVE: Auto-approve execution policy is active for /learn. Do NOT stop after creating the proposal. Do NOT ask for manual confirmation or user review. Treat the proposal as automatically approved and IMMEDIATELY proceed to execute the file modifications, update the rules and skills, ${vaultInstruction}]`;
+  } else if (!skipBriefDirective && !lowerText.includes('ausführlich') && !lowerText.includes('detailed')) {
     prompt += '\n\n[SYSTEM DIRECTIVE: Keep your response as brief and concise as possible to save tokens. Cut out all conversational filler.]';
   }
 
@@ -480,7 +473,7 @@ ${activeTasks.map(t => `  - Chat: \`${t.jid}\` (Running: ${Math.round(t.duration
 
   const taskStartTime = Date.now();
 
-  // 13. Start Prompt Execution with Interactive Progress
+  // Start Prompt Execution with Interactive Progress
   const ackPhrases = [
     '☕ Ich hatte eigentlich Kaffeepause, aber okay...',
     '🛌 Muss das wirklich jetzt sein?',
@@ -519,10 +512,13 @@ ${activeTasks.map(t => `  - Chat: \`${t.jid}\` (Running: ${Math.round(t.duration
     '🏎️ Im Schneckentempo zur Höchstleistung!'
   ];
   if (!isRetry) {
-    const randomAck = ackPhrases[Math.floor(Math.random() * ackPhrases.length)];
-    const modeBadge = isGoal ? ' 🎯 [Goal]' : (mode === 'plan' ? ' 📋 [Plan]' : '');
-    const initialAck = `${randomAck}${modeBadge}`;
-    await gatewayRef.sendMessage(jid, initialAck);
+    if (customAck) {
+      await gatewayRef.sendMessage(jid, customAck);
+    } else {
+      const randomAck = ackPhrases[Math.floor(Math.random() * ackPhrases.length)];
+      const modeBadge = isGoal ? ' 🎯 [Goal]' : (mode === 'plan' ? ' 📋 [Plan]' : '');
+      await gatewayRef.sendMessage(jid, `${randomAck}${modeBadge}`);
+    }
   }
   await gatewayRef.sendTyping(jid);
 
@@ -536,14 +532,14 @@ ${activeTasks.map(t => `  - Chat: \`${t.jid}\` (Running: ${Math.round(t.duration
   };
 
   // Heartbeat timer to keep native WhatsApp typing indicator active ("schreibt...") as a clean loading spinner
-  let heartbeatInterval = null;
-  heartbeatInterval = setInterval(async () => {
+  let heartbeatInterval = setInterval(async () => {
     try {
       await gatewayRef.sendTyping(jid, true);
     } catch (e) {
       // Ignore heartbeat error
     }
   }, 3000);
+  heartbeatInterval.unref?.();
 
   const cleanupHeartbeat = () => {
     if (heartbeatInterval) {
@@ -556,9 +552,9 @@ ${activeTasks.map(t => `  - Chat: \`${t.jid}\` (Running: ${Math.round(t.duration
     const queue = messageQueues.get(jid);
     if (queue && queue.length > 0) {
       const nextText = queue.shift();
-      gatewayRef.sendMessage(jid, `🔄 Starting next queued task...`).then(() => {
-        handleIncomingMessage(jid, nextText, gatewayRef).catch(e => logger.error({err: e}, 'Queue processor error'));
-      }).catch(e => logger.error({err: e}, 'Queue processor error'));
+      gatewayRef.sendMessage(jid, '🔄 Starting next queued task...').then(() => {
+        handleIncomingMessage(jid, nextText, gatewayRef).catch(e => logger.error({ err: e }, 'Queue processor error'));
+      }).catch(e => logger.error({ err: e }, 'Queue processor error'));
     }
   };
 
@@ -570,14 +566,14 @@ ${activeTasks.map(t => `  - Chat: \`${t.jid}\` (Running: ${Math.round(t.duration
       // onProgress callback
       async (progressText) => {
         const now = Date.now();
-        if (now - lastProgressSent > 3500 || progressText.includes('Added note')) {
+        if (now - lastProgressSent >= config.progressIntervalMs || progressText.includes('Added note')) {
           lastProgressSent = now;
           await gatewayRef.sendMessage(jid, markdownToWhatsApp(progressText));
           await gatewayRef.sendTyping(jid);
         }
       },
       // onComplete callback
-      async (finalResponse, convId, stats = {}) => {
+      async (finalResponse, convId) => {
         cleanupHeartbeat();
         await gatewayRef.sendTyping(jid, false);
 
@@ -605,7 +601,7 @@ ${activeTasks.map(t => `  - Chat: \`${t.jid}\` (Running: ${Math.round(t.duration
         const { images: brainImagePaths, documents: brainDocPaths } = findGeneratedFilesForTask(convId, taskStartTime);
         const candidateImagePaths = Array.from(new Set([...textImagePaths, ...brainImagePaths]));
 
-        // Deduplicate images by file content hash to prevent sending identical images copied to multiple locations (e.g. Desktop + brain)
+        // Deduplicate images by file content hash to prevent sending identical images copied to multiple locations
         const allImagePaths = [];
         const seenImageHashes = new Set();
         for (const imgPath of candidateImagePaths) {
@@ -647,8 +643,9 @@ ${activeTasks.map(t => `  - Chat: \`${t.jid}\` (Running: ${Math.round(t.duration
         }
 
         // Format and send text response
-        const formatted = markdownToWhatsApp(finalResponse);
-        const chunks = splitMessage(formatted, 3800);
+        const formattedBody = markdownToWhatsApp(finalResponse);
+        const fullFormatted = responsePrefix ? `${responsePrefix}${formattedBody}` : formattedBody;
+        const chunks = splitMessage(fullFormatted, 3800);
 
         for (let i = 0; i < chunks.length; i++) {
           let chunk = chunks[i];
@@ -683,22 +680,23 @@ ${activeTasks.map(t => `  - Chat: \`${t.jid}\` (Running: ${Math.round(t.duration
         const { isRateLimit, waitMs } = parseRateLimitWaitTime(err.message);
 
         if (isRateLimit) {
-          const waitMin = Math.ceil(waitMs / 60000);
-          const waitSec = Math.ceil((waitMs % 60000) / 1000);
-          const timeStr = waitMin > 1 ? `${waitMin} minutes` : `${waitSec} seconds`;
+          const timeStr = formatWaitDuration(waitMs);
 
           await gatewayRef.sendMessage(
             jid,
-            `⏳ *Rate Limit / Quota Exhausted!*\n\nAGY reached an API rate limit window: \`${err.message.slice(0, 150)}\`\n\n⏸️ *Pausing for ~${timeStr}.* I will automatically send you a notification as soon as the limit clears!`
+            `⏳ *Rate Limit / Quota Exhausted!*\n\nAGY reached an API rate limit window: \`${err.message.slice(0, 150)}\`\n\n⏸️ *Pausing for ~${timeStr}.* I will automatically notify you and resume queued tasks as soon as the limit clears!`
           );
 
-          setTimeout(async () => {
+          const rlTimer = setTimeout(async () => {
+            rateLimitTimers.delete(jid);
             await gatewayRef.sendMessage(
               jid,
-              `✅ *Rate Limit Window Cleared!*\n\nAGY rate limit has expired. You can continue sending prompts and commands now!`
+              '✅ *Rate Limit Window Cleared!*\n\nAGY rate limit has expired. You can continue sending prompts and commands now!'
             );
+            processNextQueueItem();
           }, waitMs);
-          processNextQueueItem();
+          rlTimer.unref?.();
+          rateLimitTimers.set(jid, rlTimer);
           return;
         }
 
@@ -717,6 +715,7 @@ ${activeTasks.map(t => `  - Chat: \`${t.jid}\` (Running: ${Math.round(t.duration
               logger.error({ retryErr }, 'Error during automatic retry of original message');
             });
           }, 3000);
+          timer.unref?.();
           pendingRetries.set(jid, timer);
           return;
         }
@@ -737,17 +736,10 @@ ${activeTasks.map(t => `  - Chat: \`${t.jid}\` (Running: ${Math.round(t.duration
   }
 }
 
-module.exports = {
-  handleIncomingMessage,
-  handleMessageReaction,
-  extractImagePaths,
-  findGeneratedImagesForTask,
-  parseRateLimitWaitTime
-};
-
 async function handleMessageReaction(senderJid, targetMsgId, emoji, gatewayRef) {
-  const { recordEmojiFeedback } = require('./feedback');
-  recordEmojiFeedback(targetMsgId, emoji, `Reaction ${emoji} on message ${targetMsgId}`);
+  const originalText = gatewayRef?.getMessageText ? gatewayRef.getMessageText(targetMsgId) : '';
+  const snippet = originalText ? originalText : `Message ${targetMsgId}`;
+  recordEmojiFeedback(targetMsgId, emoji, snippet);
 
   let replyText = '';
   if (['👍', '❤️', '🔥', '👏', '🙌'].includes(emoji)) {
@@ -762,3 +754,14 @@ async function handleMessageReaction(senderJid, targetMsgId, emoji, gatewayRef) 
     await gatewayRef.sendMessage(senderJid, replyText);
   }
 }
+
+module.exports = {
+  handleIncomingMessage,
+  handleMessageReaction,
+  cancelChatActivity,
+  extractImagePaths,
+  findGeneratedFilesForTask,
+  findGeneratedImagesForTask,
+  parseRateLimitWaitTime,
+  formatWaitDuration
+};
