@@ -472,7 +472,8 @@ function isJidAllowed(jid, fromMe, meUser) {
 }
 
 function sanitizeFilename(rawName, fallback = 'document') {
-  const base = path.basename(String(rawName || '')).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const normalized = String(rawName || '').replace(/\\/g, '/');
+  const base = path.posix.basename(normalized).replace(/[^a-zA-Z0-9._-]/g, '_');
   if (!base || base === '.' || base === '..') {
     return fallback;
   }
