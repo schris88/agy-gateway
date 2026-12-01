@@ -17,6 +17,7 @@ const {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   Browsers,
   downloadMediaMessage,
   areJidsSameUser,
@@ -228,7 +229,12 @@ async function startWhatsAppGateway() {
     }
 
     const { state, saveCreds } = await useMultiFileAuthState(config.authDir);
-    const { version, isLatest } = await fetchLatestBaileysVersion();
+    let versionInfo = await fetchLatestWaWebVersion();
+    if (!versionInfo.isLatest) {
+      logger.warn(`fetchLatestWaWebVersion failed (${versionInfo.error?.message || 'unknown'}), falling back to fetchLatestBaileysVersion`);
+      versionInfo = await fetchLatestBaileysVersion();
+    }
+    const { version, isLatest } = versionInfo;
     logger.info(`Using Baileys version ${version.join('.')} (isLatest: ${isLatest})`);
 
     const activeSock = makeWASocket({
