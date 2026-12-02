@@ -165,3 +165,28 @@ test('parseBackfillDays and parseBackfillCommandArgs handle durations vs chat na
   assert.deepEqual(parseBackfillCommandArgs('Marco 7'), { chatQuery: 'Marco', days: 7 });
   assert.equal(parseBackfillCommandArgs(''), null);
 });
+
+test('extractArchivableMessage never sets chatName to Me on outgoing 1:1 messages', () => {
+  const meUser = { id: '491701234567:12@s.whatsapp.net' };
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const docWithKnownContact = extractArchivableMessage({
+    key: { id: 'OUT1', remoteJid: '20495651086442@lid', fromMe: true },
+    messageTimestamp: nowSec,
+    message: { conversation: 'Hi Benedikt' }
+  }, meUser, {
+    getContactName: (jid) => (jid === '20495651086442@lid' ? 'Benedikt Chudoba' : null)
+  });
+
+  assert.equal(docWithKnownContact.senderName, 'Me');
+  assert.equal(docWithKnownContact.chatName, 'Benedikt Chudoba');
+
+  const docUnknown = extractArchivableMessage({
+    key: { id: 'OUT2', remoteJid: '99999999@lid', fromMe: true },
+    messageTimestamp: nowSec,
+    message: { conversation: 'Hi' }
+  }, meUser);
+
+  assert.equal(docUnknown.senderName, 'Me');
+  assert.equal(docUnknown.chatName, '99999999@lid');
+});

@@ -150,12 +150,18 @@ function extractArchivableMessage(msg, meUser, resolveNames = {}) {
   const resolvedChat = typeof resolveNames.getChatName === 'function'
     ? resolveNames.getChatName(chatJid)
     : chatNameCache.get(chatJid);
+  const chatContactName = !isGroup
+    ? (typeof resolveNames.getContactName === 'function'
+      ? resolveNames.getContactName(chatJid)
+      : contactNameCache.get(chatJid))
+    : null;
 
   const senderName = fromMe
     ? 'Me'
     : (msg.pushName || resolvedContact || senderFallbackNum);
 
-  const chatName = resolvedChat || (!isGroup ? senderName : chatJid);
+  // Never overwrite a 1:1 chat name with 'Me' when the outgoing message is fromMe
+  const chatName = resolvedChat || (!isGroup ? (fromMe ? (chatContactName || chatJid) : senderName) : chatJid);
   const quotedText = extractQuotedSnippet(unwrapped);
 
   let type = null;
@@ -529,12 +535,13 @@ async function archiveMessage(msg, options = {}) {
     { upsert: true }
   );
 
-  // Update chat index & lastMessageAt
+  // Update chat index & lastMessageAt (never save 'Me' as a chat name)
   const chatUpdate = {
     $max: { lastMessageAt: persistedDoc.timestamp },
     $set: { isGroup: persistedDoc.isGroup, updatedAt: new Date() }
   };
-  if (persistedDoc.chatName && persistedDoc.chatName !== persistedDoc.chatJid) {
+  if (persistedDoc.chatName && persistedDoc.chatName !== persistedDoc.chatJid && persistedDoc.chatName !== 'Me') {
+    chatNameCache.set(persistedDoc.chatJid, persistedDoc.chatName);
     chatUpdate.$set.name = persistedDoc.chatName;
     chatUpdate.$addToSet = { aliases: persistedDoc.chatName };
   }
@@ -547,6 +554,9 @@ async function archiveMessage(msg, options = {}) {
   // Update contact name if pushName was learned
   if (!persistedDoc.fromMe && msg.pushName && persistedDoc.senderJid) {
     contactNameCache.set(persistedDoc.senderJid, msg.pushName);
+    if (!persistedDoc.isGroup && persistedDoc.chatJid === persistedDoc.senderJid) {
+      chatNameCache.set(persistedDoc.chatJid, msg.pushName);
+    }
     await database.collection('contacts').updateOne(
       { _id: persistedDoc.senderJid },
       {
@@ -587,7 +597,14 @@ async function archiveMessage(msg, options = {}) {
 
 async function archiveHistoryBatch(historyData = {}, options = {}) {
   if (!config.archiveEnabled) {
-    return { archivedCount: 0, insertedCount: 0, audioQueuedCount: 0, chatJids: [] };
+    return {
+      archivedCount: 0,
+      insertedCount: 0,
+      audioQueuedCount: 0,
+      chatJids: [],
+      syncType: historyData.syncType ?? null,
+      peerDataRequestSessionId: historyData.peerDataRequestSessionId || null
+    };
   }
   const { chats = [], contacts = [], messages = [] } = historyData;
   await upsertContacts(contacts);
@@ -597,6 +614,10 @@ async function archiveHistoryBatch(historyData = {}, options = {}) {
   const sorted = [...messages].sort((a, b) => (getTimestampMs(b.messageTimestamp) || 0) - (getTimestampMs(a.messageTimestamp) || 0));
   const audioCountsByChat = new Map();
   const chatJids = new Set();
+  for (const ch of chats) {
+    if (ch?.id) chatJids.add(jidNormalizedUser(ch.id));
+    if (ch?.lidJid) chatJids.add(jidNormalizedUser(ch.lidJid));
+  }
   let archivedCount = 0;
   let insertedCount = 0;
   let audioQueuedCount = 0;
@@ -637,7 +658,9 @@ async function archiveHistoryBatch(historyData = {}, options = {}) {
     archivedCount,
     insertedCount,
     audioQueuedCount,
-    chatJids: Array.from(chatJids)
+    chatJids: Array.from(chatJids),
+    syncType: historyData.syncType ?? null,
+    peerDataRequestSessionId: historyData.peerDataRequestSessionId || null
   };
 }
 
@@ -675,11 +698,29 @@ async function findChatsByQuery(queryText) {
   if (exactNameMatches.length > 0) return exactNameMatches;
 
   const fuzzyRegex = new RegExp(escaped, 'i');
-  return chatsCol
+  const fullMatches = await chatsCol
     .find({ $or: [{ name: fuzzyRegex }, { aliases: fuzzyRegex }, { _id: fuzzyRegex }] })
     .sort({ lastMessageAt: -1, updatedAt: -1 })
     .limit(10)
     .toArray();
+  if (fullMatches.length > 0) return fullMatches;
+
+  // Token fallback (e.g. "marco kienzler" matches "Marco.K")
+  const tokens = clean.split(/\s+/).map(t => t.trim()).filter(t => t.length >= 3);
+  if (tokens.length > 1) {
+    const tokenOr = [];
+    for (const tok of tokens) {
+      const tokRegex = new RegExp(tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      tokenOr.push({ name: tokRegex }, { aliases: tokRegex }, { _id: tokRegex });
+    }
+    return chatsCol
+      .find({ $or: tokenOr })
+      .sort({ lastMessageAt: -1, updatedAt: -1 })
+      .limit(10)
+      .toArray();
+  }
+
+  return [];
 }
 
 async function getOldestMessageForChat(chatJid) {

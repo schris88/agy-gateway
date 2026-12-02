@@ -21,7 +21,8 @@ const {
   Browsers,
   downloadMediaMessage,
   areJidsSameUser,
-  jidNormalizedUser
+  jidNormalizedUser,
+  proto
 } = require('@whiskeysockets/baileys');
 const qrcodeTerminal = require('qrcode-terminal');
 const pino = require('pino');
@@ -234,50 +235,82 @@ function createGatewayRef() {
   };
 }
 
-function waitForHistoryBatch(chatJid, timeoutMs = 15000) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const onBatch = (result) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      const set = historyBatchWaiters.get(chatJid);
-      if (set) {
-        set.delete(onBatch);
-        if (set.size === 0) historyBatchWaiters.delete(chatJid);
-      }
-      resolve({ timedOut: false, result });
-    };
+function createHistoryBatchWaiter(initialKey, timeoutMs = 15000) {
+  const attachedKeys = new Set([initialKey]);
+  let settled = false;
+  let resolvePromise;
+  let timer;
 
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      const set = historyBatchWaiters.get(chatJid);
+  const cleanup = (onBatch) => {
+    for (const key of attachedKeys) {
+      const set = historyBatchWaiters.get(key);
       if (set) {
         set.delete(onBatch);
-        if (set.size === 0) historyBatchWaiters.delete(chatJid);
+        if (set.size === 0) historyBatchWaiters.delete(key);
       }
+    }
+  };
+
+  const onBatch = (result) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    cleanup(onBatch);
+    resolvePromise({ timedOut: false, result });
+  };
+
+  const promise = new Promise((resolve) => {
+    resolvePromise = resolve;
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup(onBatch);
       resolve({ timedOut: true, result: null });
     }, timeoutMs);
     timer.unref?.();
 
-    if (!historyBatchWaiters.has(chatJid)) {
-      historyBatchWaiters.set(chatJid, new Set());
+    if (!historyBatchWaiters.has(initialKey)) {
+      historyBatchWaiters.set(initialKey, new Set());
     }
-    historyBatchWaiters.get(chatJid).add(onBatch);
+    historyBatchWaiters.get(initialKey).add(onBatch);
   });
+
+  const attachKey = (key) => {
+    if (!key || settled) return;
+    attachedKeys.add(key);
+    if (!historyBatchWaiters.has(key)) {
+      historyBatchWaiters.set(key, new Set());
+    }
+    historyBatchWaiters.get(key).add(onBatch);
+  };
+
+  return { promise, attachKey };
 }
 
 function notifyHistoryWaiters(batchResult) {
-  if (!batchResult || !Array.isArray(batchResult.chatJids)) return;
-  for (const chatJid of batchResult.chatJids) {
-    const waiters = historyBatchWaiters.get(chatJid);
-    if (waiters && waiters.size > 0) {
-      for (const resolveFn of Array.from(waiters)) {
-        resolveFn(batchResult);
-      }
+  if (!batchResult) return;
+  const targetKeys = new Set(Array.isArray(batchResult.chatJids) ? batchResult.chatJids : []);
+  if (batchResult.peerDataRequestSessionId) {
+    targetKeys.add(`session:${batchResult.peerDataRequestSessionId}`);
+  }
+
+  const callbacks = new Set();
+  for (const key of targetKeys) {
+    const waiters = historyBatchWaiters.get(key);
+    if (waiters) {
+      waiters.forEach(fn => callbacks.add(fn));
     }
   }
+
+  // If phone returned an ON_DEMAND response with 0 messages (end of history), wake active waiters immediately
+  const isOnDemand = batchResult.syncType === proto?.HistorySync?.HistorySyncType?.ON_DEMAND;
+  if (callbacks.size === 0 && isOnDemand && targetKeys.size === 0) {
+    historyBatchWaiters.forEach((waiters) => {
+      waiters.forEach(fn => callbacks.add(fn));
+    });
+  }
+
+  callbacks.forEach((resolveFn) => resolveFn(batchResult));
 }
 
 async function backfillChatHistory(chatJid, days = 14) {
@@ -320,25 +353,42 @@ async function backfillChatHistory(chatJid, days = 14) {
     const MAX_PAGES = 10;
     let pagesFetched = 0;
     let audioQueued = 0;
+    let totalInsertedFromBatches = 0;
+
+    logger.info(`📚 Starting on-demand backfill for ${normalizedJid} (${days}d, anchor=${oldest.messageId} @ ${oldest.timestamp.toISOString()})`);
 
     for (let page = 0; page < MAX_PAGES; page++) {
-      const waiterPromise = waitForHistoryBatch(normalizedJid, 15000);
-      await sock.fetchMessageHistory(
+      const { promise: waiterPromise, attachKey } = createHistoryBatchWaiter(normalizedJid, 15000);
+      const requestId = await sock.fetchMessageHistory(
         50,
         { remoteJid: normalizedJid, id: oldest.messageId, fromMe: !!oldest.fromMe },
         oldest.timestamp.getTime()
       );
+      if (requestId) {
+        attachKey(`session:${requestId}`);
+      }
+
       const { timedOut, result } = await waiterPromise;
       pagesFetched++;
-      if (result?.audioQueuedCount) {
-        audioQueued += result.audioQueuedCount;
-      }
+      if (result?.audioQueuedCount) audioQueued += result.audioQueuedCount;
+      if (result?.insertedCount) totalInsertedFromBatches += result.insertedCount;
+
+      logger.info(`📚 Backfill page ${pagesFetched} for ${normalizedJid}: timedOut=${timedOut}, archived=${result?.archivedCount || 0}, inserted=${result?.insertedCount || 0}`);
 
       if (timedOut) {
         break;
       }
 
-      const newOldest = await getOldestMessageForChat(normalizedJid);
+      let newOldest = await getOldestMessageForChat(normalizedJid);
+      if ((!newOldest || newOldest.messageId === oldest.messageId) && Array.isArray(result?.chatJids)) {
+        for (const altJid of result.chatJids) {
+          if (altJid === normalizedJid) continue;
+          const altOldest = await getOldestMessageForChat(altJid);
+          if (altOldest && (!newOldest || altOldest.timestamp.getTime() < newOldest.timestamp.getTime())) {
+            newOldest = altOldest;
+          }
+        }
+      }
       if (!newOldest || newOldest.messageId === oldest.messageId) {
         break;
       }
@@ -353,11 +403,11 @@ async function backfillChatHistory(chatJid, days = 14) {
     return {
       ok: true,
       alreadyCovered: false,
-      addedMessages: Math.max(0, finalCount - initialCount),
+      addedMessages: Math.max(totalInsertedFromBatches, finalCount - initialCount),
       audioQueued,
       pagesFetched,
       oldestTimestamp: oldest.timestamp,
-      totalMessages: finalCount
+      totalMessages: Math.max(finalCount, initialCount + totalInsertedFromBatches)
     };
   } finally {
     backfillAudioOverrides.delete(normalizedJid);
@@ -405,6 +455,17 @@ async function startWhatsAppGateway() {
       logger: pino({ level: 'silent' }),
       browser: Browsers.ubuntu('Chrome'), // Standard desktop browser tuple
       syncFullHistory: false,
+      shouldSyncHistoryMessage: (histNotification) => {
+        const syncType = histNotification?.syncType;
+        return syncType === proto.Message.HistorySyncNotification.HistorySyncType.ON_DEMAND ||
+               syncType === proto.Message.HistorySyncNotification.HistorySyncType.PUSH_NAME ||
+               syncType === proto.Message.HistorySyncNotification.HistorySyncType.FULL;
+      },
+      options: {
+        httpsAgent: ipv4HttpsAgent,
+        httpAgent: ipv4HttpAgent,
+        timeout: 60000
+      },
       connectTimeoutMs: 60000,
       defaultQueryTimeoutMs: 60000,
       keepAliveIntervalMs: 25000,
@@ -485,6 +546,7 @@ async function startWhatsAppGateway() {
     // Passive read-only archive listeners (never trigger AGY or send any WhatsApp message)
     activeSock.ev.on('messaging-history.set', (historyData) => {
       if (!config.archiveEnabled) return;
+      logger.info(`📥 Received messaging-history.set (syncType=${historyData.syncType}, chats=${historyData.chats?.length || 0}, messages=${historyData.messages?.length || 0}, session=${historyData.peerDataRequestSessionId || 'none'})`);
       archiveHistoryBatch(historyData, {
         meUser: getMeUser(),
         downloadAudioFn: (m) => downloadMediaWithRetry(m, 'buffer'),
