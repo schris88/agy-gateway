@@ -17,6 +17,7 @@ const {
   getRemindersForJid
 } = require('./scheduler');
 const { findObsidianMemoryPath, recordEmojiFeedback } = require('./feedback');
+const { getArchiveStats, listRecentChats } = require('./chatArchive');
 
 const SESSIONS_FILE = path.join(config.authDir, 'chat_sessions.json');
 const chatSessions = new Map();
@@ -348,6 +349,8 @@ async function handleIncomingMessage(jid, text, gatewayRef, isRetry = false) {
 • */agents* - Native AGY subagents (research, self)
 • */skills* or */plugins* - Installed AGY skills & plugin extensions
 • */status* - Gateway status, active chat session & uptime
+• */archive* - Read-only MongoDB chat & group archive statistics
+• */chats [filter]* - List recent archived WhatsApp chats & groups
 • */reset* or */clear* - Clear chat history & start fresh AGY session
 • */cancel* - Cancel active running task
 • *<slash skill, e.g. /learn>* - All AGY slash skills work directly!
@@ -405,6 +408,46 @@ ${activeTasks.map(t => `  - Chat: \`${t.jid}\` (Running: ${Math.round(t.duration
     return;
   }
 
+  // 10. /archive
+  if (lowerText === '/archive' || lowerText === '!archive' || lowerText === '/archive stats' || lowerText === '!archive stats') {
+    const stats = await getArchiveStats();
+    if (!stats.available) {
+      await gatewayRef.sendMessage(jid, '⚠️ *WhatsApp Archive:* MongoDB is currently unavailable.');
+      return;
+    }
+    const oldest = stats.oldestAt ? new Date(stats.oldestAt).toISOString().split('T')[0] : '—';
+    const newest = stats.newestAt ? new Date(stats.newestAt).toISOString().split('T')[0] : '—';
+    await gatewayRef.sendMessage(jid, [
+      '🗄️ *WhatsApp Read-Only Archive*',
+      '',
+      `• *Database:* \`${stats.dbName}\``,
+      `• *Retention:* ${stats.retentionDays} days (~6 months)`,
+      `• *Messages:* ${stats.totalMessages}`,
+      `• *Transcribed Voice Notes:* ${stats.transcribedAudioCount}`,
+      `• *Chats / Groups:* ${stats.totalChats}`,
+      `• *Contacts:* ${stats.totalContacts}`,
+      `• *Range:* ${oldest} → ${newest}`
+    ].join('\n'));
+    return;
+  }
+
+  // 11. /chats [filter]
+  if (lowerText === '/chats' || lowerText.startsWith('/chats ') || lowerText === '!chats' || lowerText.startsWith('!chats ')) {
+    const filter = cleanText.slice(6).trim();
+    const chats = await listRecentChats(filter, 20);
+    if (!chats.length) {
+      await gatewayRef.sendMessage(jid, filter ? `ℹ️ No archived chats matching "${filter}".` : 'ℹ️ No chats archived yet.');
+      return;
+    }
+    const lines = chats.map(c => {
+      const icon = c.isGroup ? '👥' : '👤';
+      const last = c.lastMessageAt ? new Date(c.lastMessageAt).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' }) : '—';
+      return `• ${icon} *${c.name || c._id}* (${last})`;
+    });
+    await gatewayRef.sendMessage(jid, `💬 *Archived Chats${filter ? ` ("${filter}")` : ''}:*\n\n${lines.join('\n')}`);
+    return;
+  }
+
   // ── Queue Check for AGY Execution Commands ──────────────────────────────────
 
   if (isTaskRunning(jid) || pendingRetries.has(jid) || rateLimitTimers.has(jid)) {
@@ -454,6 +497,10 @@ ${activeTasks.map(t => `  - Chat: \`${t.jid}\` (Running: ${Math.round(t.duration
     prompt += `\n\n[USER DIRECTIVE: Auto-approve execution policy is active for /learn. Do NOT stop after creating the proposal. Do NOT ask for manual confirmation or user review. Treat the proposal as automatically approved and IMMEDIATELY proceed to execute the file modifications, update the rules and skills, ${vaultInstruction}]`;
   } else if (!skipBriefDirective && !lowerText.includes('ausführlich') && !lowerText.includes('detailed')) {
     prompt += '\n\n[SYSTEM DIRECTIVE: Keep your response as brief and concise as possible to save tokens. Cut out all conversational filler.]';
+  }
+
+  if (config.archiveEnabled && !skipBriefDirective) {
+    prompt += '\n\n[WHATSAPP ARCHIVE: A read-only MongoDB archive of all WhatsApp chats & groups (including transcribed voice notes, 180d retention) is available via: node scripts/query-archive.js <stats|chats|messages|sender|search>. Use it when the user asks about other chats, groups, or people. Never send WhatsApp messages to other chats.]';
   }
 
   // Retrieve active session conversation ID for multi-turn history continuity (auto-reset after 24h TTL)

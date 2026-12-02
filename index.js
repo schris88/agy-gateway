@@ -9,6 +9,7 @@ const config = require('./src/config');
 const { startWebServer } = require('./src/webServer');
 const { startWhatsAppGateway, shutdownGateway } = require('./src/gateway');
 const { cancelAllTasks } = require('./src/agyRunner');
+const { initArchive, closeArchive } = require('./src/chatArchive');
 
 async function main() {
   console.log(`
@@ -44,15 +45,21 @@ async function main() {
   const { startAutoCleanupScheduler } = require('./src/cleanup');
   startAutoCleanupScheduler();
 
-  // 3. Start WhatsApp Gateway connection
+  // 3. Initialize passive read-only MongoDB chat archive (non-fatal if MongoDB is temporarily offline)
+  initArchive().catch((err) => {
+    logger.warn(`Failed to initialize chat archive on startup: ${err.message}`);
+  });
+
+  // 4. Start WhatsApp Gateway connection
   await startWhatsAppGateway();
 }
 
-function gracefulShutdown(signal) {
+async function gracefulShutdown(signal) {
   logger.info(`Received ${signal}. Shutting down gateway gracefully...`);
   try {
     cancelAllTasks();
     shutdownGateway();
+    await closeArchive();
   } catch (e) {
     logger.warn(`Error during graceful shutdown: ${e.message}`);
   }

@@ -12,25 +12,38 @@ def transcribe(audio_path):
         import speech_recognition as sr
         r = sr.Recognizer()
         r.dynamic_energy_threshold = False
-        r.operation_timeout = 8
+        r.operation_timeout = 10
+        parts = []
         with sr.AudioFile(audio_path) as source:
-            audio_data = r.record(source)
+            # Chunk long audio into 40-second segments so Google Web Speech handles long voice notes
+            while True:
+                audio_data = r.record(source, duration=40)
+                if not audio_data.frame_data:
+                    break
 
-        # Try German first
-        try:
-            text = r.recognize_google(audio_data, language="de-DE")
-            if text and text.strip():
-                return text.strip()
-        except Exception:
-            pass
+                chunk_text = None
+                # Try German first
+                try:
+                    t = r.recognize_google(audio_data, language="de-DE")
+                    if t and t.strip():
+                        chunk_text = t.strip()
+                except Exception:
+                    pass
 
-        # Try English fallback
-        try:
-            text = r.recognize_google(audio_data, language="en-US")
-            if text and text.strip():
-                return text.strip()
-        except Exception:
-            pass
+                # Try English fallback
+                if not chunk_text:
+                    try:
+                        t = r.recognize_google(audio_data, language="en-US")
+                        if t and t.strip():
+                            chunk_text = t.strip()
+                    except Exception:
+                        pass
+
+                if chunk_text:
+                    parts.append(chunk_text)
+
+        if parts:
+            return " ".join(parts).strip()
     except Exception:
         pass
 

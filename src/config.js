@@ -49,6 +49,15 @@ const config = {
   obsidianVaultDir: (process.env.OBSIDIAN_VAULT_DIR || '').trim(),
   progressIntervalMs: Math.max(1000, Number.isFinite(parsedProgressInterval) ? parsedProgressInterval : 4000),
   maxMessageLength: 4000,
+  archiveEnabled: process.env.WHATSAPP_ARCHIVE_ENABLED !== 'false',
+  mongodbUri: (process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017').trim(),
+  mongodbDb: (process.env.MONGODB_DB || 'agy_whatsapp_archive').trim(),
+  archiveRetentionDays: Math.max(1, parseInt(process.env.ARCHIVE_RETENTION_DAYS || '180', 10) || 180),
+  archiveTranscribeAudio: process.env.ARCHIVE_TRANSCRIBE_AUDIO !== 'false',
+  archiveExcludeJids: (process.env.WHATSAPP_ARCHIVE_EXCLUDE_JIDS || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean),
 };
 
 module.exports = config;

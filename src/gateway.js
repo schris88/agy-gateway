@@ -27,15 +27,21 @@ const qrcodeTerminal = require('qrcode-terminal');
 const pino = require('pino');
 const fs = require('fs');
 const path = require('path');
-const util = require('util');
-const { execFile } = require('child_process');
-const execFileAsync = util.promisify(execFile);
 
 const logger = require('./logger');
 const config = require('./config');
 const { setQrCode, setConnectionStatus, setGatewayRefProvider } = require('./webServer');
 const { handleIncomingMessage, handleMessageReaction } = require('./commandHandler');
 const { loadReminders } = require('./scheduler');
+const { transcribeAudioBuffer } = require('./audioTranscriber');
+const {
+  initArchive,
+  upsertContacts,
+  upsertChats,
+  syncGroupsFromSocket,
+  archiveMessage,
+  archiveHistoryBatch
+} = require('./chatArchive');
 
 const MAX_SENT_IDS = 1000;
 const MAX_INCOMING_IDS = 5000;
@@ -43,6 +49,7 @@ const MAX_REACTIONS = 5000;
 const MAX_SENT_TEXTS = 500;
 
 let sock = null;
+let currentMeUser = null;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
 let conflictAttempts = 0;
@@ -103,6 +110,13 @@ function cleanupSocket() {
     sock.ev.removeAllListeners('creds.update');
     sock.ev.removeAllListeners('messages.upsert');
     sock.ev.removeAllListeners('messages.reaction');
+    sock.ev.removeAllListeners('messaging-history.set');
+    sock.ev.removeAllListeners('contacts.upsert');
+    sock.ev.removeAllListeners('contacts.update');
+    sock.ev.removeAllListeners('chats.upsert');
+    sock.ev.removeAllListeners('chats.update');
+    sock.ev.removeAllListeners('groups.upsert');
+    sock.ev.removeAllListeners('groups.update');
     sock.ws?.close();
     sock.end();
   } catch (e) {
@@ -134,9 +148,17 @@ function shutdownGateway() {
 }
 
 function createGatewayRef() {
+  const ensureOutboundAllowed = (targetJid, actionName) => {
+    if (!isOutboundTargetAllowed(targetJid, currentMeUser)) {
+      logger.warn(`🔒 Outbound guard blocked ${actionName} to non-allowed target: ${targetJid}`);
+      return false;
+    }
+    return true;
+  };
+
   return {
     sendMessage: async (targetJid, textContent) => {
-      if (!sock) return;
+      if (!sock || !ensureOutboundAllowed(targetJid, 'sendMessage')) return null;
       try {
         const sent = await sock.sendMessage(targetJid, { text: textContent });
         if (sent?.key?.id) {
@@ -151,7 +173,7 @@ function createGatewayRef() {
       }
     },
     sendImageMessage: async (targetJid, imagePath, captionText) => {
-      if (!sock) return;
+      if (!sock || !ensureOutboundAllowed(targetJid, 'sendImageMessage')) return null;
       try {
         if (!fs.existsSync(imagePath)) {
           logger.warn(`Cannot send image: file does not exist at ${imagePath}`);
@@ -171,7 +193,7 @@ function createGatewayRef() {
       }
     },
     sendDocumentMessage: async (targetJid, filePath, captionText) => {
-      if (!sock) return;
+      if (!sock || !ensureOutboundAllowed(targetJid, 'sendDocumentMessage')) return null;
       try {
         if (!fs.existsSync(filePath)) {
           logger.warn(`Cannot send document: file does not exist at ${filePath}`);
@@ -195,7 +217,7 @@ function createGatewayRef() {
       }
     },
     sendTyping: async (targetJid, isComposing = true) => {
-      if (!sock) return;
+      if (!sock || !ensureOutboundAllowed(targetJid, 'sendTyping')) return;
       try {
         await sock.sendPresenceUpdate(isComposing ? 'composing' : 'paused', targetJid);
       } catch (e) {
@@ -229,6 +251,7 @@ async function startWhatsAppGateway() {
     }
 
     const { state, saveCreds } = await useMultiFileAuthState(config.authDir);
+    currentMeUser = state?.creds?.me || null;
     let versionInfo = await fetchLatestWaWebVersion();
     if (!versionInfo.isLatest) {
       logger.warn(`fetchLatestWaWebVersion failed (${versionInfo.error?.message || 'unknown'}), falling back to fetchLatestBaileysVersion`);
@@ -251,7 +274,15 @@ async function startWhatsAppGateway() {
     });
     sock = activeSock;
 
-    activeSock.ev.on('creds.update', saveCreds);
+    const getMeUser = () => {
+      currentMeUser = { ...(state?.creds?.me || {}), ...(activeSock?.user || {}) };
+      return currentMeUser;
+    };
+
+    activeSock.ev.on('creds.update', () => {
+      getMeUser();
+      return saveCreds();
+    });
 
     activeSock.ev.on('connection.update', (update) => {
       if (activeSock !== sock || isShuttingDown) return;
@@ -298,16 +329,67 @@ async function startWhatsAppGateway() {
         reconnectAttempts = 0;
         conflictAttempts = 0;
         const me = activeSock.user;
+        getMeUser();
         logger.info(`✅ WhatsApp Connection Established! Logged in as: ${me?.name || me?.id}`);
         setConnectionStatus('CONNECTED', me);
 
         // Update gateway reference and load active reminders (idempotent on reconnect)
         const gatewayRef = createGatewayRef();
         loadReminders(gatewayRef);
+
+        // Initialize passive read-only MongoDB archive and sync group metadata
+        initArchive()
+          .then(() => syncGroupsFromSocket(activeSock))
+          .catch((e) => logger.warn(`Archive sync error on connect: ${e.message}`));
       }
     });
 
+    // Passive read-only archive listeners (never trigger AGY or send any WhatsApp message)
+    activeSock.ev.on('messaging-history.set', (historyData) => {
+      if (!config.archiveEnabled) return;
+      archiveHistoryBatch(historyData, {
+        meUser: getMeUser(),
+        downloadAudioFn: (m) => downloadMediaWithRetry(m, 'buffer')
+      }).catch((e) => logger.warn(`Failed archiving history batch: ${e.message}`));
+    });
+
+    activeSock.ev.on('contacts.upsert', (contacts) => {
+      upsertContacts(contacts).catch(() => {});
+    });
+    activeSock.ev.on('contacts.update', (contacts) => {
+      upsertContacts(contacts).catch(() => {});
+    });
+    activeSock.ev.on('chats.upsert', (chats) => {
+      upsertChats(chats).catch(() => {});
+    });
+    activeSock.ev.on('chats.update', (chats) => {
+      upsertChats(chats).catch(() => {});
+    });
+    activeSock.ev.on('groups.upsert', (groups) => {
+      upsertChats(groups).catch(() => {});
+    });
+    activeSock.ev.on('groups.update', (groups) => {
+      upsertChats(groups).catch(() => {});
+    });
+
     activeSock.ev.on('messages.upsert', async ({ messages, type }) => {
+      const meUser = getMeUser();
+
+      // 1. Passive read-only archive of ALL chats & groups (notify + history append)
+      if (config.archiveEnabled) {
+        const source = type === 'notify' ? 'live' : 'history';
+        for (const msg of messages) {
+          if (!msg?.message || gatewaySentMessageIds.has(msg.key?.id)) continue;
+          archiveMessage(msg, {
+            meUser,
+            source,
+            allowHistoryAudio: false,
+            downloadAudioFn: (m) => downloadMediaWithRetry(m, 'buffer')
+          }).catch((e) => logger.warn(`Archive message error: ${e.message}`));
+        }
+      }
+
+      // 2. Interactive command execution remains strictly restricted to live notify + allowed JIDs
       if (type !== 'notify') return;
 
       for (const msg of messages) {
@@ -350,9 +432,6 @@ async function startWhatsAppGateway() {
 
         const fromMe = !!msg.key.fromMe;
         const senderJid = msg.key.remoteJid;
-
-        // Merge sock.user and state.creds.me because sock.user sometimes lacks the .lid property
-        const meUser = { ...(state?.creds?.me || {}), ...(activeSock?.user || {}) };
 
         // Filter allowed JIDs (self-chat only by default, groups blocked by default)
         if (!isJidAllowed(senderJid, fromMe, meUser)) {
@@ -418,6 +497,51 @@ async function startWhatsAppGateway() {
   } finally {
     isStarting = false;
   }
+}
+
+function isOutboundTargetAllowed(targetJid, meUser) {
+  if (!targetJid) return false;
+
+  if (targetJid.endsWith('@g.us')) {
+    if (!config.whatsappAllowGroups) {
+      return false;
+    }
+    const groupId = targetJid.split('@')[0];
+    if (config.whatsappAllowedNumbers.includes('*')) return true;
+    return config.whatsappAllowedNumbers.some(num => num && (groupId === num || targetJid === num));
+  }
+
+  const normalizedTargetJid = jidNormalizedUser(targetJid);
+  const targetNum = normalizedTargetJid.split('@')[0].replace(/[^0-9]/g, '');
+
+  const myNum = meUser?.id ? jidNormalizedUser(meUser.id).split('@')[0].replace(/[^0-9]/g, '') : '';
+  const myLid = meUser?.lid ? jidNormalizedUser(meUser.lid).split('@')[0].replace(/[^0-9]/g, '') : '';
+
+  const isSameUser = (meUser?.id && areJidsSameUser(targetJid, meUser.id)) ||
+                     (meUser?.lid && areJidsSameUser(targetJid, meUser.lid)) ||
+                     (myNum && targetNum === myNum) ||
+                     (myLid && targetNum === myLid);
+
+  if (isSameUser) {
+    return config.whatsappAllowSelf;
+  }
+
+  if (config.whatsappAllowedNumbers.includes('*')) {
+    return true;
+  }
+
+  if (!config.whatsappAllowedNumbers.length || !targetNum) {
+    return false;
+  }
+
+  return config.whatsappAllowedNumbers.some(num => {
+    if (!num) return false;
+    if (targetNum === num) return true;
+    if (num.length >= 7 && targetNum.length >= 7) {
+      return targetNum.endsWith(num) || num.endsWith(targetNum);
+    }
+    return false;
+  });
 }
 
 function isJidAllowed(jid, fromMe, meUser) {
@@ -642,39 +766,11 @@ async function extractMessageContent(msg, senderJid, gatewayRef) {
 
     try {
       const buffer = await downloadMediaWithRetry(msg, 'buffer');
-      const oggPath = path.join(config.tmpDir, `whatsapp_audio_${Date.now()}_${Math.floor(Math.random() * 1000)}.ogg`);
-      const flacPath = oggPath.replace('.ogg', '.flac');
-      const wavPath = oggPath.replace('.ogg', '.wav');
-      fs.writeFileSync(oggPath, buffer);
-
-      // Convert OGG Opus to 16kHz mono FLAC (and WAV fallback) asynchronously so event loop stays responsive
-      try {
-        await execFileAsync('ffmpeg', ['-y', '-i', oggPath, '-ar', '16000', '-ac', '1', flacPath], { timeout: 30000 });
-      } catch (ffErr) {
-        try {
-          await execFileAsync('ffmpeg', ['-y', '-i', oggPath, '-ar', '16000', '-ac', '1', wavPath], { timeout: 30000 });
-        } catch (ffWavErr) {
-          logger.warn('ffmpeg FLAC and WAV conversion failed, using ogg file');
-        }
-      }
-
-      const audioFileToUse = fs.existsSync(flacPath) ? flacPath : (fs.existsSync(wavPath) ? wavPath : oggPath);
-
-      // Try fast SpeechRecognition asynchronously
-      let transcriptionText = null;
-      const transcribeScript = path.join(__dirname, 'transcribe.py');
-      if (fs.existsSync(transcribeScript)) {
-        const pythonBin = process.platform === 'win32' ? 'python' : 'python3';
-        try {
-          const { stdout } = await execFileAsync(pythonBin, [transcribeScript, audioFileToUse], {
-            encoding: 'utf-8',
-            timeout: 30000
-          });
-          transcriptionText = stdout.trim();
-        } catch (tErr) {
-          logger.warn(`Voice transcription produced no output or timed out: ${tErr.message}`);
-        }
-      }
+      const { text: transcriptionText, filePath: audioFileToUse } = await transcribeAudioBuffer(buffer, {
+        tmpDir: config.tmpDir,
+        prefix: 'whatsapp_audio',
+        keepFile: true
+      });
 
       clearInterval(typingInterval);
 
@@ -696,12 +792,6 @@ async function extractMessageContent(msg, senderJid, gatewayRef) {
         }
         promptText = `${quotedPrefix}[Received Voice Audio File: ${audioFileToUse}]. Transcribe audio and start response with: "🗣️ *Understood:* \\"<transcription>\\"". Fulfill the request.`;
       }
-
-      // Cleanup unused temporary audio formats to save disk space
-      try {
-        if (fs.existsSync(oggPath) && audioFileToUse !== oggPath) fs.unlinkSync(oggPath);
-        if (fs.existsSync(wavPath) && audioFileToUse !== wavPath) fs.unlinkSync(wavPath);
-      } catch (e) {}
 
       logger.info(`Downloaded voice note to ${audioFileToUse} (${buffer.length} bytes)`);
       return { type: 'audio', text: promptText, filePath: audioFileToUse };
@@ -781,6 +871,7 @@ module.exports = {
   shutdownGateway,
   clearAuthSession,
   isJidAllowed,
+  isOutboundTargetAllowed,
   sanitizeFilename,
   getMimeType,
   getGatewayRef: createGatewayRef
