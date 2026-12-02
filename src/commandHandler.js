@@ -17,7 +17,7 @@ const {
   getRemindersForJid
 } = require('./scheduler');
 const { findObsidianMemoryPath, recordEmojiFeedback } = require('./feedback');
-const { getArchiveStats, listRecentChats } = require('./chatArchive');
+const { getArchiveStats, listRecentChats, findChatsByQuery, parseBackfillDays } = require('./chatArchive');
 
 const SESSIONS_FILE = path.join(config.authDir, 'chat_sessions.json');
 const chatSessions = new Map();
@@ -351,6 +351,7 @@ async function handleIncomingMessage(jid, text, gatewayRef, isRetry = false) {
 • */status* - Gateway status, active chat session & uptime
 • */archive* - Read-only MongoDB chat & group archive statistics
 • */chats [filter]* - List recent archived WhatsApp chats & groups
+• */backfill <chat> [14d]* - Fetch recent chat history from phone into archive
 • */reset* or */clear* - Clear chat history & start fresh AGY session
 • */cancel* - Cancel active running task
 • *<slash skill, e.g. /learn>* - All AGY slash skills work directly!
@@ -445,6 +446,69 @@ ${activeTasks.map(t => `  - Chat: \`${t.jid}\` (Running: ${Math.round(t.duration
       return `• ${icon} *${c.name || c._id}* (${last})`;
     });
     await gatewayRef.sendMessage(jid, `💬 *Archived Chats${filter ? ` ("${filter}")` : ''}:*\n\n${lines.join('\n')}`);
+    return;
+  }
+
+  // 12. /backfill <chat> [days]
+  if (lowerText === '/backfill' || lowerText.startsWith('/backfill ') || lowerText === '!backfill' || lowerText.startsWith('!backfill ')) {
+    const argsStr = cleanText.slice(9).trim();
+    const parsed = parseBackfillCommandArgs(argsStr);
+    if (!parsed) {
+      await gatewayRef.sendMessage(jid, '⚠️ Usage: `/backfill <chat name or JID> [days]`\nExample: `/backfill Schulweggruppe 14d`');
+      return;
+    }
+
+    if (typeof gatewayRef.backfillChatHistory !== 'function') {
+      await gatewayRef.sendMessage(jid, '⚠️ History backfill is only available when connected to WhatsApp.');
+      return;
+    }
+
+    const matches = await findChatsByQuery(parsed.chatQuery);
+    if (matches.length === 0) {
+      await gatewayRef.sendMessage(jid, `❌ No archived chat found matching "${parsed.chatQuery}". Use \`/chats\` to inspect available chats.`);
+      return;
+    }
+
+    if (matches.length > 1) {
+      const listText = matches.slice(0, 8).map(c => `• *${c.name || c._id}* (\`${c._id}\`)`).join('\n');
+      await gatewayRef.sendMessage(jid, `🔎 Multiple chats match "${parsed.chatQuery}". Please specify:\n\n${listText}`);
+      return;
+    }
+
+    const targetChat = matches[0];
+    const displayName = targetChat.name || targetChat._id;
+    await gatewayRef.sendMessage(jid, `⏳ Starte History-Backfill für *${displayName}* (bis ${parsed.days} Tage zurück)...`);
+
+    const res = await gatewayRef.backfillChatHistory(targetChat._id, parsed.days);
+    if (!res || !res.ok) {
+      if (res?.reason === 'no_anchor') {
+        await gatewayRef.sendMessage(
+          jid,
+          `ℹ️ Für *${displayName}* ist noch keine Ausgangsnachricht im Archiv vorhanden.\nSobald in diesem Chat mindestens 1 Nachricht empfangen wurde, kann \`/backfill ${displayName} ${parsed.days}d\` den Verlauf vom Handy nachladen.`
+        );
+      } else if (res?.reason === 'already_running') {
+        await gatewayRef.sendMessage(jid, `⏳ Für *${displayName}* läuft bereits ein Backfill.`);
+      } else {
+        await gatewayRef.sendMessage(jid, `❌ Backfill fehlgeschlagen (${res?.reason || 'unbekannt'}).`);
+      }
+      return;
+    }
+
+    const oldestStr = res.oldestTimestamp
+      ? new Date(res.oldestTimestamp).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' })
+      : '—';
+
+    if (res.alreadyCovered) {
+      await gatewayRef.sendMessage(
+        jid,
+        `✅ *Backfill für ${displayName}:*\nDas Archiv reicht bereits bis *${oldestStr}* zurück (${res.totalMessages} Nachrichten gespeichert).`
+      );
+    } else {
+      await gatewayRef.sendMessage(
+        jid,
+        `✅ *Backfill für ${displayName} abgeschlossen!*\n\n• *Neu geladen:* ${res.addedMessages} Nachricht(en)\n• *Gesamt im Chat:* ${res.totalMessages}\n• *Älteste Nachricht:* ${oldestStr}\n• *Sprachnachrichten in Transkription:* ${res.audioQueued}`
+      );
+    }
     return;
   }
 
@@ -802,6 +866,27 @@ async function handleMessageReaction(senderJid, targetMsgId, emoji, gatewayRef) 
   }
 }
 
+function parseBackfillCommandArgs(argsStr) {
+  const clean = (argsStr || '').trim();
+  if (!clean) return null;
+
+  const parts = clean.split(/\s+/);
+  if (parts.length >= 2) {
+    const maybeDays = parseBackfillDays(parts[parts.length - 1]);
+    if (maybeDays !== null) {
+      return {
+        chatQuery: parts.slice(0, -1).join(' '),
+        days: maybeDays
+      };
+    }
+  }
+
+  return {
+    chatQuery: clean,
+    days: 14
+  };
+}
+
 module.exports = {
   handleIncomingMessage,
   handleMessageReaction,
@@ -810,5 +895,6 @@ module.exports = {
   findGeneratedFilesForTask,
   findGeneratedImagesForTask,
   parseRateLimitWaitTime,
-  formatWaitDuration
+  formatWaitDuration,
+  parseBackfillCommandArgs
 };

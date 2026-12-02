@@ -15,7 +15,8 @@ process.env.WHATSAPP_ALLOWED_NUMBERS = '';
 process.env.WHATSAPP_ARCHIVE_EXCLUDE_JIDS = '491700000000@s.whatsapp.net';
 
 const { isOutboundTargetAllowed } = require('../src/gateway');
-const { extractArchivableMessage } = require('../src/chatArchive');
+const { extractArchivableMessage, parseBackfillDays } = require('../src/chatArchive');
+const { parseBackfillCommandArgs } = require('../src/commandHandler');
 
 test.after(() => {
   fs.rmSync(tempRoot, { recursive: true, force: true });
@@ -148,4 +149,19 @@ test('scripts/query-archive.js --help exits cleanly', () => {
     encoding: 'utf-8'
   });
   assert.ok(out.includes('WhatsApp MongoDB Archive Query CLI'));
+});
+
+test('parseBackfillDays and parseBackfillCommandArgs handle durations vs chat names safely', () => {
+  assert.equal(parseBackfillDays('14d'), 14);
+  assert.equal(parseBackfillDays('2w'), 14);
+  assert.equal(parseBackfillDays('30'), 30);
+  assert.equal(parseBackfillDays('4b'), null);
+  assert.equal(parseBackfillDays('2026'), null);
+  assert.equal(parseBackfillDays('999d'), 180);
+
+  assert.deepEqual(parseBackfillCommandArgs('Schulweggruppe 14d'), { chatQuery: 'Schulweggruppe', days: 14 });
+  assert.deepEqual(parseBackfillCommandArgs('Elterngruppe 4b'), { chatQuery: 'Elterngruppe 4b', days: 14 });
+  assert.deepEqual(parseBackfillCommandArgs('Elterngruppe 4b 2w'), { chatQuery: 'Elterngruppe 4b', days: 14 });
+  assert.deepEqual(parseBackfillCommandArgs('Marco 7'), { chatQuery: 'Marco', days: 7 });
+  assert.equal(parseBackfillCommandArgs(''), null);
 });

@@ -40,7 +40,9 @@ const {
   upsertChats,
   syncGroupsFromSocket,
   archiveMessage,
-  archiveHistoryBatch
+  archiveHistoryBatch,
+  getOldestMessageForChat,
+  countMessagesForChat
 } = require('./chatArchive');
 
 const MAX_SENT_IDS = 1000;
@@ -61,6 +63,9 @@ const processedIncomingMessageIds = new Set();
 const gatewayStartTime = Date.now();
 const processedReactions = new Set();
 const sentMessageTexts = new Map();
+const activeBackfills = new Set();
+const backfillAudioOverrides = new Map();
+const historyBatchWaiters = new Map();
 
 function addBoundedSet(set, value, maxSize) {
   if (set.has(value)) return;
@@ -224,8 +229,141 @@ function createGatewayRef() {
         // Ignore presence errors
       }
     },
-    getMessageText: (msgId) => sentMessageTexts.get(msgId) || ''
+    getMessageText: (msgId) => sentMessageTexts.get(msgId) || '',
+    backfillChatHistory: (chatJid, days) => backfillChatHistory(chatJid, days)
   };
+}
+
+function waitForHistoryBatch(chatJid, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const onBatch = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const set = historyBatchWaiters.get(chatJid);
+      if (set) {
+        set.delete(onBatch);
+        if (set.size === 0) historyBatchWaiters.delete(chatJid);
+      }
+      resolve({ timedOut: false, result });
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const set = historyBatchWaiters.get(chatJid);
+      if (set) {
+        set.delete(onBatch);
+        if (set.size === 0) historyBatchWaiters.delete(chatJid);
+      }
+      resolve({ timedOut: true, result: null });
+    }, timeoutMs);
+    timer.unref?.();
+
+    if (!historyBatchWaiters.has(chatJid)) {
+      historyBatchWaiters.set(chatJid, new Set());
+    }
+    historyBatchWaiters.get(chatJid).add(onBatch);
+  });
+}
+
+function notifyHistoryWaiters(batchResult) {
+  if (!batchResult || !Array.isArray(batchResult.chatJids)) return;
+  for (const chatJid of batchResult.chatJids) {
+    const waiters = historyBatchWaiters.get(chatJid);
+    if (waiters && waiters.size > 0) {
+      for (const resolveFn of Array.from(waiters)) {
+        resolveFn(batchResult);
+      }
+    }
+  }
+}
+
+async function backfillChatHistory(chatJid, days = 14) {
+  if (!sock || typeof sock.fetchMessageHistory !== 'function') {
+    return { ok: false, reason: 'not_connected' };
+  }
+
+  const normalizedJid = jidNormalizedUser(chatJid);
+  if (activeBackfills.has(normalizedJid)) {
+    return { ok: false, reason: 'already_running' };
+  }
+
+  activeBackfills.add(normalizedJid);
+  try {
+    let oldest = await getOldestMessageForChat(normalizedJid);
+    if (!oldest) {
+      return { ok: false, reason: 'no_anchor' };
+    }
+
+    const cutoffMs = Date.now() - days * 86400 * 1000;
+    const initialCount = await countMessagesForChat(normalizedJid);
+
+    if (oldest.timestamp.getTime() <= cutoffMs) {
+      return {
+        ok: true,
+        alreadyCovered: true,
+        addedMessages: 0,
+        audioQueued: 0,
+        pagesFetched: 0,
+        oldestTimestamp: oldest.timestamp,
+        totalMessages: initialCount
+      };
+    }
+
+    backfillAudioOverrides.set(normalizedJid, {
+      maxHistoryAudioAgeMs: days * 86400 * 1000,
+      maxHistoryAudio: 25
+    });
+
+    const MAX_PAGES = 10;
+    let pagesFetched = 0;
+    let audioQueued = 0;
+
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const waiterPromise = waitForHistoryBatch(normalizedJid, 15000);
+      await sock.fetchMessageHistory(
+        50,
+        { remoteJid: normalizedJid, id: oldest.messageId, fromMe: !!oldest.fromMe },
+        oldest.timestamp.getTime()
+      );
+      const { timedOut, result } = await waiterPromise;
+      pagesFetched++;
+      if (result?.audioQueuedCount) {
+        audioQueued += result.audioQueuedCount;
+      }
+
+      if (timedOut) {
+        break;
+      }
+
+      const newOldest = await getOldestMessageForChat(normalizedJid);
+      if (!newOldest || newOldest.messageId === oldest.messageId) {
+        break;
+      }
+      oldest = newOldest;
+      if (oldest.timestamp.getTime() <= cutoffMs) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 800));
+    }
+
+    const finalCount = await countMessagesForChat(normalizedJid);
+    return {
+      ok: true,
+      alreadyCovered: false,
+      addedMessages: Math.max(0, finalCount - initialCount),
+      audioQueued,
+      pagesFetched,
+      oldestTimestamp: oldest.timestamp,
+      totalMessages: finalCount
+    };
+  } finally {
+    backfillAudioOverrides.delete(normalizedJid);
+    historyBatchWaiters.delete(normalizedJid);
+    activeBackfills.delete(normalizedJid);
+  }
 }
 
 // Register live gateway ref provider for web dashboard tasks
@@ -349,8 +487,11 @@ async function startWhatsAppGateway() {
       if (!config.archiveEnabled) return;
       archiveHistoryBatch(historyData, {
         meUser: getMeUser(),
-        downloadAudioFn: (m) => downloadMediaWithRetry(m, 'buffer')
-      }).catch((e) => logger.warn(`Failed archiving history batch: ${e.message}`));
+        downloadAudioFn: (m) => downloadMediaWithRetry(m, 'buffer'),
+        getChatAudioOptions: (chatJid) => backfillAudioOverrides.get(chatJid)
+      })
+        .then((res) => notifyHistoryWaiters(res))
+        .catch((e) => logger.warn(`Failed archiving history batch: ${e.message}`));
     });
 
     activeSock.ev.on('contacts.upsert', (contacts) => {

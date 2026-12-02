@@ -506,7 +506,13 @@ async function processTranscriptionQueue() {
 
 async function archiveMessage(msg, options = {}) {
   if (!config.archiveEnabled) return null;
-  const { meUser, source = 'live', downloadAudioFn = null, allowHistoryAudio = false } = options;
+  const {
+    meUser,
+    source = 'live',
+    downloadAudioFn = null,
+    allowHistoryAudio = false,
+    maxHistoryAudioAgeMs = MAX_HISTORY_AUDIO_AGE_MS
+  } = options;
 
   const doc = extractArchivableMessage(msg, meUser);
   if (!doc) return null;
@@ -552,9 +558,10 @@ async function archiveMessage(msg, options = {}) {
     );
   }
 
+  let audioQueued = false;
   // Enqueue background audio transcription only for newly inserted audio messages
   if (insertRes.upsertedCount > 0 && needsTranscription && downloadAudioFn) {
-    const isRecentEnough = Date.now() - persistedDoc.timestamp.getTime() <= MAX_HISTORY_AUDIO_AGE_MS;
+    const isRecentEnough = Date.now() - persistedDoc.timestamp.getTime() <= maxHistoryAudioAgeMs;
     if (source === 'live' || (allowHistoryAudio && isRecentEnough)) {
       enqueueAudioTranscription({
         docId: persistedDoc._id,
@@ -562,6 +569,7 @@ async function archiveMessage(msg, options = {}) {
         durationSec: persistedDoc.audioDurationSec || 0,
         downloadAudioFn
       });
+      audioQueued = true;
     } else {
       await database.collection('messages').updateOne(
         { _id: persistedDoc._id },
@@ -570,30 +578,126 @@ async function archiveMessage(msg, options = {}) {
     }
   }
 
-  return persistedDoc;
+  return {
+    doc: persistedDoc,
+    inserted: insertRes.upsertedCount > 0,
+    audioQueued
+  };
 }
 
 async function archiveHistoryBatch(historyData = {}, options = {}) {
-  if (!config.archiveEnabled) return;
+  if (!config.archiveEnabled) {
+    return { archivedCount: 0, insertedCount: 0, audioQueuedCount: 0, chatJids: [] };
+  }
   const { chats = [], contacts = [], messages = [] } = historyData;
   await upsertContacts(contacts);
   await upsertChats(chats);
 
   // Process newest messages first so recent audio cap favors recent voice notes
   const sorted = [...messages].sort((a, b) => (getTimestampMs(b.messageTimestamp) || 0) - (getTimestampMs(a.messageTimestamp) || 0));
-  let historyAudioEnqueued = 0;
+  const audioCountsByChat = new Map();
+  const chatJids = new Set();
+  let archivedCount = 0;
+  let insertedCount = 0;
+  let audioQueuedCount = 0;
 
   for (const msg of sorted) {
     try {
-      const allowHistoryAudio = historyAudioEnqueued < MAX_HISTORY_AUDIO_PER_SYNC;
-      const res = await archiveMessage(msg, { ...options, source: 'history', allowHistoryAudio });
-      if (res && res.type === 'audio' && allowHistoryAudio) {
-        historyAudioEnqueued++;
+      const rawChat = msg?.key?.remoteJid;
+      const normalizedChat = rawChat ? jidNormalizedUser(rawChat) : '';
+      const chatOverride = (normalizedChat && typeof options.getChatAudioOptions === 'function')
+        ? options.getChatAudioOptions(normalizedChat)
+        : null;
+      const maxHistoryAudio = chatOverride?.maxHistoryAudio ?? options.maxHistoryAudio ?? MAX_HISTORY_AUDIO_PER_SYNC;
+      const maxHistoryAudioAgeMs = chatOverride?.maxHistoryAudioAgeMs ?? options.maxHistoryAudioAgeMs ?? MAX_HISTORY_AUDIO_AGE_MS;
+      const usedForChat = audioCountsByChat.get(normalizedChat) || 0;
+      const allowHistoryAudio = usedForChat < maxHistoryAudio;
+
+      const res = await archiveMessage(msg, {
+        ...options,
+        source: 'history',
+        allowHistoryAudio,
+        maxHistoryAudioAgeMs
+      });
+      if (res && res.doc) {
+        archivedCount++;
+        chatJids.add(res.doc.chatJid);
+        if (res.inserted) insertedCount++;
+        if (res.audioQueued) {
+          audioQueuedCount++;
+          audioCountsByChat.set(res.doc.chatJid, usedForChat + 1);
+        }
       }
     } catch (e) {
       // Never abort remaining history batch on a single malformed message
     }
   }
+
+  return {
+    archivedCount,
+    insertedCount,
+    audioQueuedCount,
+    chatJids: Array.from(chatJids)
+  };
+}
+
+function parseBackfillDays(token) {
+  if (!token || typeof token !== 'string') return null;
+  const trimmed = token.trim().toLowerCase();
+  const match = trimmed.match(/^(\d+)(d|w)?$/);
+  if (!match) return null;
+
+  const value = parseInt(match[1], 10);
+  const unit = match[2] || '';
+  if (!Number.isFinite(value) || value <= 0) return null;
+  // Avoid misinterpreting 4-digit years (e.g. "2026") at the end of a group name as days
+  if (!unit && value > 365) return null;
+
+  const rawDays = unit === 'w' ? value * 7 : value;
+  return Math.max(1, Math.min(rawDays, config.archiveRetentionDays));
+}
+
+async function findChatsByQuery(queryText) {
+  const database = await getArchiveDb();
+  if (!database || !queryText || !queryText.trim()) return [];
+  const clean = queryText.trim();
+  const chatsCol = database.collection('chats');
+
+  const exactById = await chatsCol.findOne({ _id: clean });
+  if (exactById) return [exactById];
+
+  const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const exactNameMatches = await chatsCol
+    .find({ name: new RegExp(`^${escaped}$`, 'i') })
+    .sort({ lastMessageAt: -1, updatedAt: -1 })
+    .limit(10)
+    .toArray();
+  if (exactNameMatches.length > 0) return exactNameMatches;
+
+  const fuzzyRegex = new RegExp(escaped, 'i');
+  return chatsCol
+    .find({ $or: [{ name: fuzzyRegex }, { aliases: fuzzyRegex }, { _id: fuzzyRegex }] })
+    .sort({ lastMessageAt: -1, updatedAt: -1 })
+    .limit(10)
+    .toArray();
+}
+
+async function getOldestMessageForChat(chatJid) {
+  const database = await getArchiveDb();
+  if (!database || !chatJid) return null;
+  const normalized = jidNormalizedUser(chatJid);
+  const docs = await database.collection('messages')
+    .find({ chatJid: normalized }, { projection: { messageId: 1, chatJid: 1, fromMe: 1, timestamp: 1 } })
+    .sort({ timestamp: 1 })
+    .limit(1)
+    .toArray();
+  return docs[0] || null;
+}
+
+async function countMessagesForChat(chatJid) {
+  const database = await getArchiveDb();
+  if (!database || !chatJid) return 0;
+  return database.collection('messages').countDocuments({ chatJid: jidNormalizedUser(chatJid) });
 }
 
 async function getArchiveStats() {
@@ -654,5 +758,9 @@ module.exports = {
   archiveHistoryBatch,
   getArchiveStats,
   listRecentChats,
-  unwrapMessage
+  unwrapMessage,
+  parseBackfillDays,
+  findChatsByQuery,
+  getOldestMessageForChat,
+  countMessagesForChat
 };
