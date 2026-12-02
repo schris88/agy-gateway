@@ -65,6 +65,7 @@ const gatewayStartTime = Date.now();
 const processedReactions = new Set();
 const sentMessageTexts = new Map();
 const activeBackfills = new Set();
+const activeBackfillSessions = new Map();
 const backfillAudioOverrides = new Map();
 const historyBatchWaiters = new Map();
 
@@ -324,6 +325,7 @@ async function backfillChatHistory(chatJid, days = 14) {
   }
 
   activeBackfills.add(normalizedJid);
+  const sessionIds = [];
   try {
     let oldest = await getOldestMessageForChat(normalizedJid);
     if (!oldest) {
@@ -337,6 +339,7 @@ async function backfillChatHistory(chatJid, days = 14) {
       return {
         ok: true,
         alreadyCovered: true,
+        timedOut: false,
         addedMessages: 0,
         audioQueued: 0,
         pagesFetched: 0,
@@ -354,17 +357,20 @@ async function backfillChatHistory(chatJid, days = 14) {
     let pagesFetched = 0;
     let audioQueued = 0;
     let totalInsertedFromBatches = 0;
+    let anyTimedOut = false;
 
     logger.info(`📚 Starting on-demand backfill for ${normalizedJid} (${days}d, anchor=${oldest.messageId} @ ${oldest.timestamp.toISOString()})`);
 
     for (let page = 0; page < MAX_PAGES; page++) {
-      const { promise: waiterPromise, attachKey } = createHistoryBatchWaiter(normalizedJid, 15000);
+      const { promise: waiterPromise, attachKey } = createHistoryBatchWaiter(normalizedJid, 20000);
       const requestId = await sock.fetchMessageHistory(
         50,
         { remoteJid: normalizedJid, id: oldest.messageId, fromMe: !!oldest.fromMe },
         oldest.timestamp.getTime()
       );
       if (requestId) {
+        activeBackfillSessions.set(requestId, normalizedJid);
+        sessionIds.push(requestId);
         attachKey(`session:${requestId}`);
       }
 
@@ -376,6 +382,7 @@ async function backfillChatHistory(chatJid, days = 14) {
       logger.info(`📚 Backfill page ${pagesFetched} for ${normalizedJid}: timedOut=${timedOut}, archived=${result?.archivedCount || 0}, inserted=${result?.insertedCount || 0}`);
 
       if (timedOut) {
+        anyTimedOut = true;
         break;
       }
 
@@ -403,6 +410,7 @@ async function backfillChatHistory(chatJid, days = 14) {
     return {
       ok: true,
       alreadyCovered: false,
+      timedOut: anyTimedOut,
       addedMessages: Math.max(totalInsertedFromBatches, finalCount - initialCount),
       audioQueued,
       pagesFetched,
@@ -410,6 +418,9 @@ async function backfillChatHistory(chatJid, days = 14) {
       totalMessages: Math.max(finalCount, initialCount + totalInsertedFromBatches)
     };
   } finally {
+    for (const sid of sessionIds) {
+      activeBackfillSessions.delete(sid);
+    }
     backfillAudioOverrides.delete(normalizedJid);
     historyBatchWaiters.delete(normalizedJid);
     activeBackfills.delete(normalizedJid);
@@ -546,11 +557,14 @@ async function startWhatsAppGateway() {
     // Passive read-only archive listeners (never trigger AGY or send any WhatsApp message)
     activeSock.ev.on('messaging-history.set', (historyData) => {
       if (!config.archiveEnabled) return;
-      logger.info(`📥 Received messaging-history.set (syncType=${historyData.syncType}, chats=${historyData.chats?.length || 0}, messages=${historyData.messages?.length || 0}, session=${historyData.peerDataRequestSessionId || 'none'})`);
+      const reqSid = historyData.peerDataRequestSessionId;
+      const canonicalChatJid = reqSid ? activeBackfillSessions.get(reqSid) : undefined;
+      logger.info(`📥 Received messaging-history.set (syncType=${historyData.syncType}, chats=${historyData.chats?.length || 0}, messages=${historyData.messages?.length || 0}, session=${reqSid || 'none'}, canonical=${canonicalChatJid || 'none'})`);
       archiveHistoryBatch(historyData, {
         meUser: getMeUser(),
         downloadAudioFn: (m) => downloadMediaWithRetry(m, 'buffer'),
-        getChatAudioOptions: (chatJid) => backfillAudioOverrides.get(chatJid)
+        getChatAudioOptions: (chatJid) => backfillAudioOverrides.get(chatJid),
+        canonicalChatJid
       })
         .then((res) => notifyHistoryWaiters(res))
         .catch((e) => logger.warn(`Failed archiving history batch: ${e.message}`));

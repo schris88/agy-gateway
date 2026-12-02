@@ -503,6 +503,11 @@ ${activeTasks.map(t => `  - Chat: \`${t.jid}\` (Running: ${Math.round(t.duration
         jid,
         `✅ *Backfill für ${displayName}:*\nDas Archiv reicht bereits bis *${oldestStr}* zurück (${res.totalMessages} Nachrichten gespeichert).`
       );
+    } else if (res.timedOut && res.addedMessages === 0) {
+      await gatewayRef.sendMessage(
+        jid,
+        `⚠️ *Backfill für ${displayName}:*\nVom Handy kam innerhalb von 20s keine Antwort (Timeout). Bitte prüfe, ob WhatsApp auf dem Handy online ist, und versuche es erneut.`
+      );
     } else {
       await gatewayRef.sendMessage(
         jid,

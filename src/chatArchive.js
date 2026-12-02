@@ -106,12 +106,17 @@ function extractArchivableMessage(msg, meUser, resolveNames = {}) {
     return null;
   }
 
-  const chatJid = jidNormalizedUser(rawRemoteJid);
-  if (config.archiveExcludeJids.includes(chatJid)) {
+  const rawChatJid = jidNormalizedUser(rawRemoteJid);
+  const isGroup = rawChatJid.endsWith('@g.us');
+  const chatJid = (!isGroup && resolveNames.canonicalChatJid)
+    ? jidNormalizedUser(resolveNames.canonicalChatJid)
+    : rawChatJid;
+
+  if (config.archiveExcludeJids.includes(chatJid) || config.archiveExcludeJids.includes(rawChatJid)) {
     return null;
   }
 
-  if (isSelfChatJid(chatJid, meUser)) {
+  if (isSelfChatJid(chatJid, meUser) || isSelfChatJid(rawChatJid, meUser)) {
     return null;
   }
 
@@ -135,7 +140,6 @@ function extractArchivableMessage(msg, meUser, resolveNames = {}) {
     return null;
   }
 
-  const isGroup = chatJid.endsWith('@g.us');
   const fromMe = !!msg.key.fromMe;
 
   const rawSenderJid = fromMe
@@ -517,10 +521,11 @@ async function archiveMessage(msg, options = {}) {
     source = 'live',
     downloadAudioFn = null,
     allowHistoryAudio = false,
-    maxHistoryAudioAgeMs = MAX_HISTORY_AUDIO_AGE_MS
+    maxHistoryAudioAgeMs = MAX_HISTORY_AUDIO_AGE_MS,
+    canonicalChatJid = undefined
   } = options;
 
-  const doc = extractArchivableMessage(msg, meUser);
+  const doc = extractArchivableMessage(msg, meUser, canonicalChatJid ? { canonicalChatJid } : {});
   if (!doc) return null;
 
   const database = await getArchiveDb();
@@ -614,6 +619,9 @@ async function archiveHistoryBatch(historyData = {}, options = {}) {
   const sorted = [...messages].sort((a, b) => (getTimestampMs(b.messageTimestamp) || 0) - (getTimestampMs(a.messageTimestamp) || 0));
   const audioCountsByChat = new Map();
   const chatJids = new Set();
+  if (options.canonicalChatJid) {
+    chatJids.add(jidNormalizedUser(options.canonicalChatJid));
+  }
   for (const ch of chats) {
     if (ch?.id) chatJids.add(jidNormalizedUser(ch.id));
     if (ch?.lidJid) chatJids.add(jidNormalizedUser(ch.lidJid));
@@ -626,19 +634,23 @@ async function archiveHistoryBatch(historyData = {}, options = {}) {
     try {
       const rawChat = msg?.key?.remoteJid;
       const normalizedChat = rawChat ? jidNormalizedUser(rawChat) : '';
-      const chatOverride = (normalizedChat && typeof options.getChatAudioOptions === 'function')
-        ? options.getChatAudioOptions(normalizedChat)
+      const effectiveChat = (!normalizedChat.endsWith('@g.us') && options.canonicalChatJid)
+        ? jidNormalizedUser(options.canonicalChatJid)
+        : normalizedChat;
+      const chatOverride = (effectiveChat && typeof options.getChatAudioOptions === 'function')
+        ? options.getChatAudioOptions(effectiveChat)
         : null;
       const maxHistoryAudio = chatOverride?.maxHistoryAudio ?? options.maxHistoryAudio ?? MAX_HISTORY_AUDIO_PER_SYNC;
       const maxHistoryAudioAgeMs = chatOverride?.maxHistoryAudioAgeMs ?? options.maxHistoryAudioAgeMs ?? MAX_HISTORY_AUDIO_AGE_MS;
-      const usedForChat = audioCountsByChat.get(normalizedChat) || 0;
+      const usedForChat = audioCountsByChat.get(effectiveChat) || 0;
       const allowHistoryAudio = usedForChat < maxHistoryAudio;
 
       const res = await archiveMessage(msg, {
         ...options,
         source: 'history',
         allowHistoryAudio,
-        maxHistoryAudioAgeMs
+        maxHistoryAudioAgeMs,
+        canonicalChatJid: options.canonicalChatJid
       });
       if (res && res.doc) {
         archivedCount++;

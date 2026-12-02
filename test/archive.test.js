@@ -190,3 +190,21 @@ test('extractArchivableMessage never sets chatName to Me on outgoing 1:1 message
   assert.equal(docUnknown.senderName, 'Me');
   assert.equal(docUnknown.chatName, '99999999@lid');
 });
+
+test('extractArchivableMessage maps 1:1 phone JID to canonicalChatJid during backfill', () => {
+  const meUser = { id: '491701234567:12@s.whatsapp.net', lid: '123456789012345@lid' };
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const doc = extractArchivableMessage({
+    key: { id: 'HIST1', remoteJid: '491769876543@s.whatsapp.net', fromMe: false },
+    pushName: 'Benedikt Chudoba',
+    messageTimestamp: nowSec,
+    message: { conversation: 'Alte Nachricht' }
+  }, meUser, {
+    canonicalChatJid: '20495651086442@lid'
+  });
+
+  assert.equal(doc.chatJid, '20495651086442@lid');
+  assert.equal(doc._id, '20495651086442@lid:HIST1');
+  assert.equal(doc.chatName, 'Benedikt Chudoba');
+});
