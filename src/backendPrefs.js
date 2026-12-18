@@ -7,7 +7,32 @@ const { MODEL_CATALOGS, getModelCatalog } = require('./modelsCatalog');
 
 /** @type {Map<string, { backend: string|null, models: Record<string, string> }>} */
 const memory = new Map();
+/** Self-chat aliases (phone JID + LID) so dashboard prefs apply to WhatsApp @lid chats. */
+let selfAliases = new Set();
+let preferredSelfJid = null;
 let loaded = false;
+
+function setSelfChatAliases(jids = []) {
+  const normalized = jids
+    .filter(Boolean)
+    .map((j) => String(j).trim())
+    .filter(Boolean);
+  selfAliases = new Set(normalized);
+  preferredSelfJid =
+    normalized.find((j) => j.endsWith('@s.whatsapp.net')) || normalized[0] || null;
+}
+
+/**
+ * Map LID/phone self-chat JIDs onto one stable prefs key (prefer phone JID).
+ */
+function prefsKey(jid) {
+  const key = String(jid || '').trim();
+  if (!key) return key;
+  if (preferredSelfJid && (selfAliases.has(key) || key === preferredSelfJid)) {
+    return preferredSelfJid;
+  }
+  return key;
+}
 
 function emptyModels() {
   return Object.fromEntries(BACKENDS.map((id) => [id, '']));
@@ -84,19 +109,20 @@ function save() {
 
 function ensureEntry(jid) {
   load();
-  if (!memory.has(jid)) {
-    memory.set(jid, { backend: null, models: emptyModels() });
+  const key = prefsKey(jid);
+  if (!memory.has(key)) {
+    memory.set(key, { backend: null, models: emptyModels() });
   }
-  return memory.get(jid);
+  return memory.get(key);
 }
 
 function getChatBackend(jid) {
   load();
-  return memory.get(jid)?.backend || null;
+  return memory.get(prefsKey(jid))?.backend || null;
 }
 
 function setChatBackend(jid, backend) {
-  const entry = ensureEntry(jid);
+  const entry = ensureEntry(prefsKey(jid));
   const value = String(backend || '')
     .trim()
     .toLowerCase();
@@ -110,7 +136,8 @@ function setChatBackend(jid, backend) {
 
 function clearChatBackend(jid) {
   load();
-  const entry = memory.get(jid);
+  const key = prefsKey(jid);
+  const entry = memory.get(key);
   if (!entry) return false;
   entry.backend = null;
   save();
@@ -123,12 +150,12 @@ function getChatModel(jid, backendId) {
     .trim()
     .toLowerCase();
   if (!BACKENDS.includes(id)) return null;
-  const value = memory.get(jid)?.models?.[id];
+  const value = memory.get(prefsKey(jid))?.models?.[id];
   return value ? String(value) : null;
 }
 
 function setChatModel(jid, backendId, model) {
-  const entry = ensureEntry(jid);
+  const entry = ensureEntry(prefsKey(jid));
   const id = String(backendId || '')
     .trim()
     .toLowerCase();
@@ -174,7 +201,8 @@ function resolveModel(jid, backendId, options = {}) {
 
 function describeChatPrefs(jid) {
   load();
-  const entry = memory.get(jid) || { backend: null, models: emptyModels() };
+  const key = prefsKey(jid);
+  const entry = memory.get(key) || { backend: null, models: emptyModels() };
   const active = resolveBackend(jid);
   const model = resolveModel(jid, active) || null;
   return {
@@ -184,6 +212,7 @@ function describeChatPrefs(jid) {
     model,
     models: { ...emptyModels(), ...entry.models },
     catalogs: Object.fromEntries(BACKENDS.map((id) => [id, getModelCatalog(id)])),
+    prefsKey: key,
   };
 }
 
@@ -196,6 +225,8 @@ module.exports = {
   resolveBackend,
   resolveModel,
   describeChatPrefs,
+  setSelfChatAliases,
+  prefsKey,
   BACKENDS,
   MODEL_CATALOGS,
 };

@@ -23,7 +23,17 @@ function setQrCode(qr) {
 
 function setConnectionStatus(status, user = null) {
   connectionStatus = status;
-  if (user) connectedUser = user;
+  if (user) {
+    connectedUser = user;
+    try {
+      const { setSelfChatAliases } = require('./backendPrefs');
+      const phone = user.id ? jidNormalizedUser(user.id) : null;
+      const lid = user.lid ? jidNormalizedUser(user.lid) : null;
+      setSelfChatAliases([phone, lid].filter(Boolean));
+    } catch (e) {
+      logger.warn(`Failed to register self-chat aliases: ${e.message}`);
+    }
+  }
 }
 
 function setGatewayRefProvider(providerFn) {

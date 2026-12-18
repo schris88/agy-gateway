@@ -148,6 +148,12 @@ test('chat backend override beats env default and persists', () => {
   prefs.clearChatBackend('jid-1');
   assert.equal(prefs.resolveBackend('jid-1'), 'agy');
 
+  // Self-chat LID must resolve to the same prefs as phone JID (dashboard vs WhatsApp)
+  prefs.setSelfChatAliases(['4917643318140@s.whatsapp.net', '167087146332305@lid']);
+  prefs.setChatBackend('4917643318140@s.whatsapp.net', 'cursor');
+  assert.equal(prefs.resolveBackend('167087146332305@lid'), 'cursor');
+  assert.equal(prefs.prefsKey('167087146332305@lid'), '4917643318140@s.whatsapp.net');
+
   process.env.AUTH_DIR = prevAuth;
   process.env.AGENT_BACKEND = prevBackend;
   process.env.CURSOR_MODEL = prevCursorModel;
