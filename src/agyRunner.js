@@ -6,7 +6,17 @@ const config = require('./config');
 const { getBackend, listBackends } = require('./backends');
 const { applyNormalizedEvent } = require('./backends/normalize');
 const { formatHumanReadableProgress } = require('./backends/progress');
-const { resolveBackend, getChatBackend, setChatBackend, clearChatBackend, BACKENDS } = require('./backendPrefs');
+const {
+  resolveBackend,
+  resolveModel,
+  getChatBackend,
+  setChatBackend,
+  clearChatBackend,
+  getChatModel,
+  setChatModel,
+  describeChatPrefs,
+  BACKENDS,
+} = require('./backendPrefs');
 
 const activeTasks = new Map();
 const MAX_STDERR_CHARS = 16384;
@@ -109,11 +119,14 @@ function startTask(jid, prompt, options = {}, onProgress, onComplete, onError, o
 
   const backendId = resolveBackend(jid, options);
   const backend = getBackend(backendId);
+  const model = resolveModel(jid, backendId, options);
+  if (model && !options.model) options = { ...options, model };
 
   const taskState = {
     jid,
     prompt,
     backendId,
+    model: model || null,
     child: null,
     agent: null,
     run: null,
@@ -201,6 +214,7 @@ function getAllActiveTasks() {
       jid,
       prompt: task.prompt,
       backendId: task.backendId,
+      model: task.model || null,
       isGoal: task.isGoal,
       durationMs: Date.now() - task.startTime,
       conversationId: task.conversationId,
@@ -211,17 +225,15 @@ function getAllActiveTasks() {
 }
 
 function describeBackendStatus(jid) {
-  const active = resolveBackend(jid);
-  const chatOverride = getChatBackend(jid);
+  const prefs = describeChatPrefs(jid);
   const backends = listBackends();
-  const activeInfo = backends.find((b) => b.id === active) || null;
+  const activeInfo = backends.find((b) => b.id === prefs.active) || null;
+  const modelPart = prefs.model ? ` · model ${prefs.model}` : '';
   const detail = activeInfo
-    ? `${activeInfo.label} — ${activeInfo.detail}`
-    : active;
+    ? `${activeInfo.label} — ${activeInfo.detail}${modelPart}`
+    : `${prefs.active}${modelPart}`;
   return {
-    active,
-    chatOverride,
-    envDefault: config.agentBackend,
+    ...prefs,
     detail,
     ready: activeInfo ? !!activeInfo.ready : false,
     backends,
@@ -236,9 +248,12 @@ module.exports = {
   getActiveTask,
   getAllActiveTasks,
   resolveBackend,
+  resolveModel,
   getChatBackend,
   setChatBackend,
   clearChatBackend,
+  getChatModel,
+  setChatModel,
   describeBackendStatus,
   formatHumanReadableProgress,
   BACKENDS,

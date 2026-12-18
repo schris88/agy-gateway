@@ -442,6 +442,7 @@ async function handleIncomingMessage(jid, text, gatewayRef, isRetry = false) {
 • *Connection:* ✅ Connected & Online
 • *Uptime:* ${uptimeMin} minutes
 • *Backend:* \`${backendInfo.active}\` — ${backendInfo.detail}
+• *Model:* \`${backendInfo.model || 'default'}\`
 • *Chat override:* ${backendInfo.chatOverride ? `\`${backendInfo.chatOverride}\`` : '_none_'}
 • *Env default:* \`${backendInfo.envDefault}\`
 • *Active Chat Memory:* ${session?.conversationId ? `\`${session.conversationId}\`` : 'None (New)'}
@@ -688,7 +689,7 @@ ${activeTasks.map((t) => `  - Chat: \`${t.jid}\` [${t.backendId || '?'}] (Runnin
     isGoal,
     effort: isGoal ? 'high' : undefined,
     mode,
-    continueConvId
+    continueConvId,
   };
 
   // Heartbeat timer to keep native WhatsApp typing indicator active ("schreibt...") as a clean loading spinner

@@ -129,27 +129,44 @@ app.get('/api/status', (req, res) => {
   }
 });
 
-// ─── API: Switch agent backend for a chat ─────────────────────────────────────
+// ─── API: Switch agent backend / model for a chat ─────────────────────────────
 app.post('/api/backend', requireDashboardAuth, (req, res) => {
   try {
-    const { setChatBackend, clearChatBackend, describeBackendStatus, BACKENDS } = require('./agyRunner');
-    const { jid, backend } = req.body || {};
+    const {
+      setChatBackend,
+      clearChatBackend,
+      setChatModel,
+      describeBackendStatus,
+      BACKENDS,
+    } = require('./agyRunner');
+    const { jid, backend, model, clearBackend } = req.body || {};
     if (!jid || typeof jid !== 'string') {
       return res.status(400).json({ error: 'jid required' });
     }
     const normalizedJid = jidNormalizedUser(jid);
     const value = backend == null ? '' : String(backend).trim().toLowerCase();
 
-    if (!value || value === 'default' || value === 'env' || value === 'clear') {
+    if (clearBackend || value === 'default' || value === 'env' || value === 'clear') {
       clearChatBackend(normalizedJid);
-    } else if (!BACKENDS.includes(value)) {
-      return res.status(400).json({ error: `Unknown backend "${backend}". Allowed: ${BACKENDS.join(', ')}` });
-    } else {
+    } else if (value) {
+      if (!BACKENDS.includes(value)) {
+        return res.status(400).json({ error: `Unknown backend "${backend}". Allowed: ${BACKENDS.join(', ')}` });
+      }
       setChatBackend(normalizedJid, value);
     }
 
+    // Model can be set for a specific backend (defaults to active/selected)
+    if (Object.prototype.hasOwnProperty.call(req.body || {}, 'model')) {
+      const modelBackend = value && BACKENDS.includes(value)
+        ? value
+        : require('./agyRunner').resolveBackend(normalizedJid);
+      setChatModel(normalizedJid, modelBackend, model);
+    }
+
     const status = describeBackendStatus(normalizedJid);
-    logger.info(`Dashboard set backend for ${normalizedJid}: active=${status.active} override=${status.chatOverride || 'none'}`);
+    logger.info(
+      `Dashboard prefs for ${normalizedJid}: active=${status.active} model=${status.model || 'default'} override=${status.chatOverride || 'none'}`,
+    );
     res.json({ success: true, ...status });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -265,13 +282,17 @@ app.get('/', async (req, res) => {
     .status-badge.warn .status-dot { background: var(--yellow); box-shadow: 0 0 8px var(--yellow); }
     .status-badge.bad { background: rgba(239,68,68,0.15); color: var(--red); border-color: rgba(239,68,68,0.35); }
     .status-badge.bad .status-dot { background: var(--red); box-shadow: 0 0 8px var(--red); }
-    .backend-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-top: 12px; }
-    .backend-btn { background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 12px; color: var(--text); text-align: left; cursor: pointer; transition: border-color 0.15s, background 0.15s; }
-    .backend-btn:hover { border-color: rgba(96,165,250,0.5); background: rgba(59,130,246,0.08); }
-    .backend-btn.active { border-color: rgba(16,185,129,0.55); background: rgba(16,185,129,0.12); }
-    .backend-btn.unavailable { opacity: 0.55; }
-    .backend-btn .name { font-weight: 700; font-size: 0.95rem; display: block; }
-    .backend-btn .meta { font-size: 0.72rem; color: var(--muted); margin-top: 4px; line-height: 1.35; word-break: break-all; }
+    .backend-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-top: 12px; }
+    .backend-card { background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 14px; color: var(--text); text-align: left; transition: border-color 0.15s, background 0.15s; }
+    .backend-card:hover { border-color: rgba(96,165,250,0.45); }
+    .backend-card.active { border-color: rgba(16,185,129,0.55); background: rgba(16,185,129,0.12); }
+    .backend-card.unavailable { opacity: 0.7; }
+    .backend-card .name { font-weight: 700; font-size: 0.95rem; display: block; }
+    .backend-card .meta { font-size: 0.72rem; color: var(--muted); margin-top: 4px; line-height: 1.35; word-break: break-all; }
+    .backend-card .select-btn { margin-top: 10px; width: 100%; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.14); border-radius: 8px; padding: 7px 10px; color: var(--text); font-size: 0.8rem; font-weight: 600; cursor: pointer; }
+    .backend-card.active .select-btn { background: rgba(16,185,129,0.2); border-color: rgba(16,185,129,0.45); }
+    .backend-card label { display: block; margin-top: 10px; font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .backend-card select, .backend-card .custom-model { width: 100%; margin-top: 6px; background: rgba(0,0,0,0.25); border: 1px solid rgba(255,255,255,0.12); border-radius: 8px; padding: 8px 10px; color: var(--text); font-size: 0.82rem; font-family: inherit; }
     .backend-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; align-items: center; }
   </style>
 </head>
@@ -305,8 +326,9 @@ app.get('/', async (req, res) => {
     </div>
 
     <div class="card full-width">
-      <h2>🧰 Agent Backend</h2>
+      <h2>🧰 Agent Backend &amp; Models</h2>
       <div class="list-item"><span>Active:</span> <strong id="backend-active">…</strong></div>
+      <div class="list-item"><span>Active model:</span> <strong id="backend-model">…</strong></div>
       <div class="list-item"><span>Chat override:</span> <strong id="backend-override">…</strong></div>
       <div class="list-item"><span>Env default:</span> <strong id="backend-env">…</strong></div>
       <div class="list-item"><span>Detail:</span> <strong id="backend-detail" style="text-align:right;max-width:70%;">…</strong></div>
@@ -398,21 +420,65 @@ app.get('/', async (req, res) => {
       }
     }
 
+    function currentModelFor(backend, id) {
+      const saved = (backend.models && backend.models[id]) || '';
+      if (saved) return saved;
+      if (id === backend.active && backend.model) return backend.model;
+      if (id === 'cursor') return 'auto';
+      return '';
+    }
+
+    function modelOptionsHtml(backend, id) {
+      const catalog = (backend.catalogs && backend.catalogs[id]) || [{ id: '', label: 'Default' }];
+      const selected = currentModelFor(backend, id);
+      const ids = new Set(catalog.map(o => o.id));
+      let opts = catalog.map(o => {
+        const val = o.id;
+        const sel = val === selected ? ' selected' : '';
+        const label = o.label || (val || 'Default');
+        return '<option value="' + escapeHtml(val) + '"' + sel + '>' + escapeHtml(label) + '</option>';
+      }).join('');
+      if (selected && !ids.has(selected)) {
+        opts += '<option value="' + escapeHtml(selected) + '" selected>' + escapeHtml(selected) + ' (custom)</option>';
+      }
+      opts += '<option value="__custom__">Custom…</option>';
+      return opts;
+    }
+
+    let lastBackendSig = '';
     function renderBackend(backend) {
       if (!backend) return;
       document.getElementById('backend-active').textContent = backend.active || '—';
+      document.getElementById('backend-model').textContent = backend.model || 'default';
       document.getElementById('backend-override').textContent = backend.chatOverride || 'none';
       document.getElementById('backend-env').textContent = backend.envDefault || 'agy';
       document.getElementById('backend-detail').textContent = backend.detail || '—';
       const grid = document.getElementById('backend-grid');
       const backends = backend.backends || [];
+      const sig = JSON.stringify({
+        active: backend.active,
+        model: backend.model,
+        models: backend.models,
+        ready: backends.map(b => [b.id, b.ready, b.detail]),
+      });
+      if (sig === lastBackendSig && grid.children.length) return;
+      lastBackendSig = sig;
       grid.innerHTML = backends.map(b => {
         const active = b.id === backend.active;
-        const cls = 'backend-btn' + (active ? ' active' : '') + (b.ready ? '' : ' unavailable');
-        return '<button type="button" class="' + cls + '" data-backend="' + escapeHtml(b.id) + '">' +
+        const cls = 'backend-card' + (active ? ' active' : '') + (b.ready ? '' : ' unavailable');
+        const modelVal = currentModelFor(backend, b.id);
+        return '<div class="' + cls + '" data-backend="' + escapeHtml(b.id) + '">' +
           '<span class="name">' + escapeHtml(b.label || b.id) + (active ? ' ✓' : '') + '</span>' +
           '<div class="meta">' + escapeHtml(b.kind) + ' · ' + (b.ready ? 'ready' : 'unavailable') + '<br>' + escapeHtml(b.detail || '') + '</div>' +
-        '</button>';
+          '<button type="button" class="select-btn" data-action="select" data-backend="' + escapeHtml(b.id) + '">' +
+            (active ? 'Selected' : 'Use this backend') +
+          '</button>' +
+          '<label for="model-' + escapeHtml(b.id) + '">Model</label>' +
+          '<select id="model-' + escapeHtml(b.id) + '" class="model-select" data-backend="' + escapeHtml(b.id) + '">' +
+            modelOptionsHtml(backend, b.id) +
+          '</select>' +
+          '<input type="text" class="custom-model" data-backend="' + escapeHtml(b.id) + '" placeholder="custom model id" style="display:none;margin-top:6px" value="' + escapeHtml(modelVal) + '" />' +
+        '</div>';
       }).join('');
     }
 
@@ -432,11 +498,12 @@ app.get('/', async (req, res) => {
             const safeJid = escapeHtml(t.jid);
             const safeJidLabel = escapeHtml(String(t.jid || '').split('@')[0]);
             const safeBackend = escapeHtml(t.backendId || '?');
+            const safeModel = escapeHtml(t.model || 'default');
             const safeTool = t.lastStatusText ? '<div class="task-tool">' + escapeHtml(t.lastStatusText.replace(/\\*/g, '')) + '</div>' : '';
             return '<div class="task-item">' +
               '<div class="task-info">' +
                 '<div class="task-prompt" title="' + safePrompt + '">' + (t.isGoal ? '🎯 ' : '') + safePrompt + '</div>' +
-                '<div class="task-meta">⏱ ' + fmt(t.durationMs) + ' &nbsp;|&nbsp; ' + safeBackend + ' &nbsp;|&nbsp; ' + safeJidLabel + '</div>' +
+                '<div class="task-meta">⏱ ' + fmt(t.durationMs) + ' &nbsp;|&nbsp; ' + safeBackend + ' / ' + safeModel + ' &nbsp;|&nbsp; ' + safeJidLabel + '</div>' +
                 safeTool +
               '</div>' +
               '<button class="cancel-btn" data-jid="' + safeJid + '">✖ Cancel</button>' +
@@ -452,7 +519,7 @@ app.get('/', async (req, res) => {
       }
     }
 
-    async function setBackend(backend) {
+    async function updatePrefs(payload, okMsg) {
       const st = document.getElementById('backend-status');
       if (!SELF_JID) {
         st.style.color = '#ef4444';
@@ -460,12 +527,12 @@ app.get('/', async (req, res) => {
         return;
       }
       st.style.color = '#94a3b8';
-      st.textContent = '⏳ Updating backend...';
+      st.textContent = '⏳ Updating...';
       try {
         const res = await fetch('/api/backend', {
           method: 'POST',
           headers: authHeaders(),
-          body: JSON.stringify({ jid: SELF_JID, backend })
+          body: JSON.stringify({ jid: SELF_JID, ...payload })
         });
         const data = await res.json().catch(() => ({}));
         if (res.status === 401) {
@@ -478,7 +545,7 @@ app.get('/', async (req, res) => {
           return;
         }
         st.style.color = '#10b981';
-        st.textContent = backend ? ('✅ Backend set to ' + data.active) : '✅ Using env default';
+        st.textContent = okMsg || ('✅ ' + data.active + ' / ' + (data.model || 'default'));
         renderBackend(data);
         setTimeout(() => { st.textContent = ''; }, 4000);
       } catch (e) {
@@ -533,10 +600,38 @@ app.get('/', async (req, res) => {
     document.getElementById('save-token-btn').addEventListener('click', saveToken);
     document.getElementById('launch-btn').addEventListener('click', launchTask);
     document.getElementById('launch-prompt').addEventListener('keydown', e => { if (e.key === 'Enter') launchTask(); });
-    document.getElementById('backend-clear-btn').addEventListener('click', () => setBackend(null));
+    document.getElementById('backend-clear-btn').addEventListener('click', () => updatePrefs({ clearBackend: true }, '✅ Using env default'));
     document.getElementById('backend-grid').addEventListener('click', e => {
-      const btn = e.target.closest('.backend-btn');
-      if (btn && btn.dataset.backend) setBackend(btn.dataset.backend);
+      const btn = e.target.closest('[data-action="select"]');
+      if (btn && btn.dataset.backend) {
+        updatePrefs({ backend: btn.dataset.backend }, '✅ Backend set to ' + btn.dataset.backend);
+      }
+    });
+    document.getElementById('backend-grid').addEventListener('change', e => {
+      const sel = e.target.closest('select.model-select');
+      if (!sel || !sel.dataset.backend) return;
+      const card = sel.closest('.backend-card');
+      const custom = card && card.querySelector('input.custom-model');
+      if (sel.value === '__custom__') {
+        if (custom) {
+          custom.style.display = 'block';
+          custom.focus();
+        }
+        return;
+      }
+      if (custom) custom.style.display = 'none';
+      updatePrefs(
+        { backend: sel.dataset.backend, model: sel.value },
+        '✅ ' + sel.dataset.backend + ' model → ' + (sel.value || 'default')
+      );
+    });
+    document.getElementById('backend-grid').addEventListener('keydown', e => {
+      const input = e.target.closest('input.custom-model');
+      if (!input || e.key !== 'Enter' || !input.dataset.backend) return;
+      updatePrefs(
+        { backend: input.dataset.backend, model: input.value.trim() },
+        '✅ ' + input.dataset.backend + ' model → ' + (input.value.trim() || 'default')
+      );
     });
     document.getElementById('tasks-container').addEventListener('click', e => {
       const btn = e.target.closest('.cancel-btn');

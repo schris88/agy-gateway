@@ -308,19 +308,25 @@ test('webServer exposes backend status and allows authenticated backend switch',
     });
     assert.equal(unauth.status, 401);
 
+    assert.ok(status.backend.catalogs);
+    assert.ok(Array.isArray(status.backend.catalogs.agy));
+    assert.ok(Array.isArray(status.backend.catalogs.cursor));
+
     const setRes = await fetch(`${baseUrl}/api/backend`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-Dashboard-Token': token,
       },
-      body: JSON.stringify({ jid, backend: 'codex' }),
+      body: JSON.stringify({ jid, backend: 'codex', model: 'o3' }),
     });
     assert.equal(setRes.status, 200);
     const setBody = await setRes.json();
     assert.equal(setBody.success, true);
     assert.equal(setBody.active, 'codex');
     assert.equal(setBody.chatOverride, 'codex');
+    assert.equal(setBody.model, 'o3');
+    assert.equal(setBody.models.codex, 'o3');
 
     const clearRes = await fetch(`${baseUrl}/api/backend`, {
       method: 'POST',
@@ -328,7 +334,7 @@ test('webServer exposes backend status and allows authenticated backend switch',
         'Content-Type': 'application/json',
         'X-Dashboard-Token': token,
       },
-      body: JSON.stringify({ jid, backend: null }),
+      body: JSON.stringify({ jid, clearBackend: true }),
     });
     assert.equal(clearRes.status, 200);
     const clearBody = await clearRes.json();

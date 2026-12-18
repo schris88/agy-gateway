@@ -114,11 +114,14 @@ test('chat backend override beats env default and persists', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-backend-prefs-'));
   const prevAuth = process.env.AUTH_DIR;
   const prevBackend = process.env.AGENT_BACKEND;
+  const prevCursorModel = process.env.CURSOR_MODEL;
   process.env.AUTH_DIR = tmp;
   process.env.AGENT_BACKEND = 'agy';
+  process.env.CURSOR_MODEL = 'auto';
 
   // Re-require modules with fresh env
   delete require.cache[require.resolve('../src/config')];
+  delete require.cache[require.resolve('../src/modelsCatalog')];
   delete require.cache[require.resolve('../src/backendPrefs')];
   const prefs = require('../src/backendPrefs');
 
@@ -127,8 +130,19 @@ test('chat backend override beats env default and persists', () => {
   assert.equal(prefs.resolveBackend('jid-1'), 'codex');
   assert.equal(prefs.getChatBackend('jid-1'), 'codex');
 
+  prefs.setChatModel('jid-1', 'codex', 'o3');
+  assert.equal(prefs.getChatModel('jid-1', 'codex'), 'o3');
+  assert.equal(prefs.resolveModel('jid-1', 'codex'), 'o3');
+
+  prefs.setChatBackend('jid-1', 'cursor');
+  assert.equal(prefs.resolveModel('jid-1', 'cursor'), 'auto');
+  prefs.setChatModel('jid-1', 'cursor', 'composer-2.5');
+  assert.equal(prefs.resolveModel('jid-1', 'cursor'), 'composer-2.5');
+
   const saved = JSON.parse(fs.readFileSync(path.join(tmp, 'backend_prefs.json'), 'utf8'));
-  assert.equal(saved['jid-1'], 'codex');
+  assert.equal(saved['jid-1'].backend, 'cursor');
+  assert.equal(saved['jid-1'].models.codex, 'o3');
+  assert.equal(saved['jid-1'].models.cursor, 'composer-2.5');
 
   assert.throws(() => prefs.setChatBackend('jid-1', 'nope'), /Unknown backend/);
   prefs.clearChatBackend('jid-1');
@@ -136,6 +150,8 @@ test('chat backend override beats env default and persists', () => {
 
   process.env.AUTH_DIR = prevAuth;
   process.env.AGENT_BACKEND = prevBackend;
+  process.env.CURSOR_MODEL = prevCursorModel;
   delete require.cache[require.resolve('../src/config')];
+  delete require.cache[require.resolve('../src/modelsCatalog')];
   delete require.cache[require.resolve('../src/backendPrefs')];
 });

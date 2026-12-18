@@ -24,18 +24,22 @@ async function startCursorTask(taskState, prompt, options, onProgress, onComplet
   }
 
   const modelId = options.model || config.cursorModel;
+  const model =
+    modelId === 'composer-2.5-fast'
+      ? { id: 'composer-2.5', params: [{ id: 'fast', value: 'true' }] }
+      : { id: modelId };
   let agent;
   try {
     if (options.continueConvId) {
       agent = await Agent.resume(options.continueConvId, {
         apiKey,
-        model: { id: modelId },
+        model,
         local: { cwd: config.workspaceDir },
       });
     } else {
       agent = await Agent.create({
         apiKey,
-        model: { id: modelId },
+        model,
         local: { cwd: config.workspaceDir },
       });
     }
