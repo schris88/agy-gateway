@@ -4,41 +4,56 @@ const os = require('os');
 const { execSync } = require('child_process');
 require('dotenv').config();
 
-function findAgyBinary() {
-  if (process.env.AGY_BIN_PATH && fs.existsSync(process.env.AGY_BIN_PATH)) {
-    return process.env.AGY_BIN_PATH;
+const BACKENDS = ['agy', 'codex', 'claude', 'cursor'];
+
+function findBinary(envKey, names) {
+  const envPath = process.env[envKey];
+  if (envPath && fs.existsSync(envPath)) return envPath;
+  for (const name of names) {
+    const local = path.join(os.homedir(), '.local/bin', name);
+    if (fs.existsSync(local)) return local;
   }
-  const defaultLocalPath = path.join(os.homedir(), '.local/bin/agy');
-  if (fs.existsSync(defaultLocalPath)) {
-    return defaultLocalPath;
-  }
-  try {
-    const lookupCmd = process.platform === 'win32' ? 'where agy' : 'which agy';
-    const resolved = execSync(lookupCmd, { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] })
-      .split(/\r?\n/)[0]
-      .trim();
-    if (resolved && fs.existsSync(resolved)) {
-      return resolved;
+  for (const name of names) {
+    try {
+      const lookupCmd = process.platform === 'win32' ? `where ${name}` : `which ${name}`;
+      const resolved = execSync(lookupCmd, { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] })
+        .split(/\r?\n/)[0]
+        .trim();
+      if (resolved && fs.existsSync(resolved)) return resolved;
+    } catch {
+      // ignore
     }
-  } catch (e) {
-    // Ignore error if lookup fails
   }
-  return 'agy'; // Fallback to PATH
+  return names[0];
+}
+
+function parseBackend(raw) {
+  const value = String(raw || 'agy')
+    .trim()
+    .toLowerCase();
+  return BACKENDS.includes(value) ? value : 'agy';
 }
 
 const allowedNumbersRaw = (process.env.WHATSAPP_ALLOWED_NUMBERS || '').trim();
 const parsedProgressInterval = parseInt(process.env.PROGRESS_INTERVAL_MS || '4000', 10);
 
 const config = {
-  agyBinPath: findAgyBinary(),
-  whatsappAllowSelf: process.env.WHATSAPP_ALLOW_SELF !== 'false', // Default true for self chat
-  whatsappAllowGroups: process.env.WHATSAPP_ALLOW_GROUPS === 'true', // Default false (ignore group chats)
-  whatsappAllowedNumbers: allowedNumbersRaw === '*'
-    ? ['*']
-    : allowedNumbersRaw
-        .split(',')
-        .map(n => n.trim().replace(/[^0-9*]/g, ''))
-        .filter(Boolean),
+  agentBackend: parseBackend(process.env.AGENT_BACKEND),
+  backends: BACKENDS,
+  agyBinPath: findBinary('AGY_BIN_PATH', ['agy']),
+  codexBinPath: findBinary('CODEX_BIN_PATH', ['codex']),
+  claudeBinPath: findBinary('CLAUDE_BIN_PATH', ['claude']),
+  cursorApiKey: (process.env.CURSOR_API_KEY || process.env.CURSOR_AUTH_TOKEN || '').trim(),
+  cursorModel: (process.env.CURSOR_MODEL || 'composer-2.5').trim(),
+  whatsappAllowSelf: process.env.WHATSAPP_ALLOW_SELF !== 'false',
+  whatsappAllowGroups: process.env.WHATSAPP_ALLOW_GROUPS === 'true',
+  whatsappAllowedNumbers:
+    allowedNumbersRaw === '*'
+      ? ['*']
+      : allowedNumbersRaw
+          .split(',')
+          .map((n) => n.trim().replace(/[^0-9*]/g, ''))
+          .filter(Boolean),
   port: parseInt(process.env.PORT || '3000', 10) || 3000,
   webHost: (process.env.WEB_HOST || '0.0.0.0').trim(),
   dashboardToken: (process.env.DASHBOARD_TOKEN || '').trim(),
@@ -56,8 +71,11 @@ const config = {
   archiveTranscribeAudio: process.env.ARCHIVE_TRANSCRIBE_AUDIO !== 'false',
   archiveExcludeJids: (process.env.WHATSAPP_ARCHIVE_EXCLUDE_JIDS || '')
     .split(',')
-    .map(s => s.trim())
+    .map((s) => s.trim())
     .filter(Boolean),
 };
 
 module.exports = config;
+module.exports.BACKENDS = BACKENDS;
+module.exports.parseBackend = parseBackend;
+module.exports.findBinary = findBinary;

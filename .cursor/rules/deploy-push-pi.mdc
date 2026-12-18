@@ -1,0 +1,13 @@
+---
+description: Always commit+push gateway changes; restart Pi PM2 when needed
+alwaysApply: true
+---
+
+# Deploy: push and restart Pi
+
+When finishing meaningful changes in this repo:
+
+1. **Commit and push** to `origin` (usually `main`) without waiting to be asked again — the user wants changes pushed every time.
+2. **Deploy to the Pi** (`sxlib@192.168.50.53`, path `/home/sxlib/agy-gateway`): prefer `git pull` on the Pi after push; run `npm install` if dependencies changed.
+3. **Restart Pi processes when needed**: `pm2 restart start_gateway` (or the affected app) after code/config/dependency changes that affect the running daemon. Skip restart for docs-only or test-only commits that do not affect runtime.
+4. Do not commit secrets (`.env`, tokens, credentials).

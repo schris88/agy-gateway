@@ -9,7 +9,11 @@ const {
   startTask,
   cancelTask,
   isTaskRunning,
-  getAllActiveTasks
+  getAllActiveTasks,
+  setChatBackend,
+  clearChatBackend,
+  describeBackendStatus,
+  BACKENDS,
 } = require('./agyRunner');
 const {
   addReminder,
@@ -232,7 +236,40 @@ async function handleIncomingMessage(jid, text, gatewayRef, isRetry = false) {
     clearChatTimers(jid);
     chatSessions.delete(jid);
     saveSessions();
-    await gatewayRef.sendMessage(jid, '🧹 *AGY Conversation Session Reset!* Starting a new fresh session.');
+    clearChatBackend(jid);
+    await gatewayRef.sendMessage(
+      jid,
+      '🧹 *Conversation Session Reset!* Fresh session; chat backend override cleared (env default applies).',
+    );
+    return;
+  }
+
+  // 1b. /backend [name]
+  if (lowerText === '/backend' || lowerText.startsWith('/backend ') || lowerText === '!backend' || lowerText.startsWith('!backend ')) {
+    const arg = cleanText.slice(8).trim().toLowerCase();
+    const info = describeBackendStatus(jid);
+    if (!arg) {
+      await gatewayRef.sendMessage(
+        jid,
+        [
+          '🧰 *Agent Backend*',
+          '',
+          `• *Active:* \`${info.active}\` — ${info.detail}`,
+          `• *Chat override:* ${info.chatOverride ? `\`${info.chatOverride}\`` : '_none_'}`,
+          `• *Env default:* \`${info.envDefault}\``,
+          `• *Available:* ${BACKENDS.map((b) => `\`${b}\``).join(', ')}`,
+          '',
+          'Usage: `/backend agy|codex|claude|cursor`',
+        ].join('\n'),
+      );
+      return;
+    }
+    try {
+      const set = setChatBackend(jid, arg);
+      await gatewayRef.sendMessage(jid, `✅ Agent backend for this chat set to *${set}*.`);
+    } catch (err) {
+      await gatewayRef.sendMessage(jid, `❌ ${err.message}`);
+    }
     return;
   }
 
@@ -338,6 +375,7 @@ async function handleIncomingMessage(jid, text, gatewayRef, isRetry = false) {
     const session = chatSessions.get(jid);
     const hasHistory = !!session?.conversationId;
 
+    const backendInfo = describeBackendStatus(jid);
     const helpMessage = `
 🚀 *Native AGY Slash Commands & Functions*
 
@@ -345,6 +383,7 @@ async function handleIncomingMessage(jid, text, gatewayRef, isRetry = false) {
 • */plan <prompt>* - Step-by-step plan execution mode
 • */remind <time> <msg>* - Schedule reminder alert (e.g. \`/remind 10m Check server\`)
 • */export <file_path>* - Send file directly as WhatsApp document attachment
+• */backend [name]* - Switch agent backend for this chat (\`agy\`, \`codex\`, \`claude\`, \`cursor\`)
 • */models* - Native AGY model & effort reference
 • */agents* - Native AGY subagents (research, self)
 • */skills* or */plugins* - Installed AGY skills & plugin extensions
@@ -352,11 +391,12 @@ async function handleIncomingMessage(jid, text, gatewayRef, isRetry = false) {
 • */archive* - Read-only MongoDB chat & group archive statistics
 • */chats [filter]* - List recent archived WhatsApp chats & groups
 • */backfill <chat> [14d]* - Fetch recent chat history from phone into archive
-• */reset* or */clear* - Clear chat history & start fresh AGY session
+• */reset* or */clear* - Clear chat history & backend override; start fresh session
 • */cancel* - Cancel active running task
 • *<slash skill, e.g. /learn>* - All AGY slash skills work directly!
 
-💡 *AGY Context Memory:* ${hasHistory ? '🧠 *Active session memory enabled*' : '🆕 *New session*'}
+💡 *Context Memory:* ${hasHistory ? '🧠 *Active session memory enabled*' : '🆕 *New session*'}
+🧰 *Backend:* \`${backendInfo.active}\`
 `.trim();
     await gatewayRef.sendMessage(jid, helpMessage);
     return;
@@ -394,16 +434,20 @@ async function handleIncomingMessage(jid, text, gatewayRef, isRetry = false) {
     const uptimeMin = Math.round(process.uptime() / 60);
     const session = chatSessions.get(jid);
     const queueLen = messageQueues.get(jid)?.length || 0;
+    const backendInfo = describeBackendStatus(jid);
 
     const statusMsg = `
 📊 *AGY Gateway Status*
 
 • *Connection:* ✅ Connected & Online
 • *Uptime:* ${uptimeMin} minutes
+• *Backend:* \`${backendInfo.active}\` — ${backendInfo.detail}
+• *Chat override:* ${backendInfo.chatOverride ? `\`${backendInfo.chatOverride}\`` : '_none_'}
+• *Env default:* \`${backendInfo.envDefault}\`
 • *Active Chat Memory:* ${session?.conversationId ? `\`${session.conversationId}\`` : 'None (New)'}
 • *Queued Messages:* ${queueLen}
 • *Active Tasks:* ${activeTasks.length}
-${activeTasks.map(t => `  - Chat: \`${t.jid}\` (Running: ${Math.round(t.durationMs / 1000)}s)`).join('\n')}
+${activeTasks.map((t) => `  - Chat: \`${t.jid}\` [${t.backendId || '?'}] (Running: ${Math.round(t.durationMs / 1000)}s)`).join('\n')}
 `.trim();
     await gatewayRef.sendMessage(jid, statusMsg);
     return;

@@ -25,6 +25,7 @@
   "author": "Antigravity Team",
   "license": "MIT",
   "dependencies": {
+    "@cursor/sdk": "^1.6.1",
     "@whiskeysockets/baileys": "^6.7.18",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
