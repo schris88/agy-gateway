@@ -44,7 +44,7 @@ const config = {
   codexBinPath: findBinary('CODEX_BIN_PATH', ['codex']),
   claudeBinPath: findBinary('CLAUDE_BIN_PATH', ['claude']),
   cursorApiKey: (process.env.CURSOR_API_KEY || process.env.CURSOR_AUTH_TOKEN || '').trim(),
-  cursorModel: (process.env.CURSOR_MODEL || 'composer-2.5').trim(),
+  cursorModel: (process.env.CURSOR_MODEL || 'auto').trim(),
   whatsappAllowSelf: process.env.WHATSAPP_ALLOW_SELF !== 'false',
   whatsappAllowGroups: process.env.WHATSAPP_ALLOW_GROUPS === 'true',
   whatsappAllowedNumbers:
