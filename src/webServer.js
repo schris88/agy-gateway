@@ -230,6 +230,9 @@ app.get('/', async (req, res) => {
     const safeCpuModel = escapeHtml(cpuModel.slice(0, 20));
     const safePlatform = escapeHtml(`${os.type()} ${os.arch()}`);
     const safeSelfJidJson = JSON.stringify(selfJid);
+    // Dashboard HTML is LAN-only; bootstrap the API token so users don't paste it manually.
+    // Cursor SDK login (CURSOR_API_KEY) is separate from this dashboard API token.
+    const safeDashboardTokenJson = JSON.stringify(getDashboardToken());
 
     res.send(`<!DOCTYPE html>
 <html lang="en">
@@ -347,8 +350,9 @@ app.get('/', async (req, res) => {
     <div class="card full-width">
       <h2>🚀 Launch New Task</h2>
       <div class="token-row">
-        <input type="password" id="api-token" placeholder="Dashboard API Token (DASHBOARD_TOKEN or auth_info_baileys/dashboard_token)" autocomplete="off" />
+        <input type="password" id="api-token" placeholder="Auto-filled from Pi (override optional)" autocomplete="off" />
         <button class="token-btn" id="save-token-btn">Save Token</button>
+        <span style="font-size:0.75rem;color:var(--muted);">API token is issued by this server — Cursor SDK login is separate.</span>
       </div>
       <div class="launch-form">
         <input type="text" id="launch-prompt" placeholder="Enter prompt..." autocomplete="off" />
@@ -360,6 +364,7 @@ app.get('/', async (req, res) => {
   </div>
   <script>
     const SELF_JID = ${safeSelfJidJson};
+    const BOOTSTRAP_TOKEN = ${safeDashboardTokenJson};
     const TOKEN_STORAGE_KEY = 'agy_dashboard_token';
 
     function escapeHtml(str) {
@@ -372,15 +377,17 @@ app.get('/', async (req, res) => {
     }
 
     function getSavedToken() {
-      return localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+      const stored = localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+      return stored || BOOTSTRAP_TOKEN || '';
     }
 
     function saveToken() {
       const val = document.getElementById('api-token').value.trim();
-      localStorage.setItem(TOKEN_STORAGE_KEY, val);
+      if (val) localStorage.setItem(TOKEN_STORAGE_KEY, val);
+      else localStorage.removeItem(TOKEN_STORAGE_KEY);
       const st = document.getElementById('launch-status');
       st.style.color = '#10b981';
-      st.textContent = val ? '🔐 Token saved in browser.' : '🔓 Token cleared.';
+      st.textContent = val ? '🔐 Token saved in browser.' : '🔓 Cleared — using server bootstrap token.';
       setTimeout(() => { st.textContent = ''; }, 3000);
     }
 
@@ -597,6 +604,9 @@ app.get('/', async (req, res) => {
     }
 
     document.getElementById('api-token').value = getSavedToken();
+    if (!localStorage.getItem(TOKEN_STORAGE_KEY) && BOOTSTRAP_TOKEN) {
+      localStorage.setItem(TOKEN_STORAGE_KEY, BOOTSTRAP_TOKEN);
+    }
     document.getElementById('save-token-btn').addEventListener('click', saveToken);
     document.getElementById('launch-btn').addEventListener('click', launchTask);
     document.getElementById('launch-prompt').addEventListener('keydown', e => { if (e.key === 'Enter') launchTask(); });
