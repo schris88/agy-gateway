@@ -1,0 +1,11 @@
+---
+description: Never duplicate project folders or create name-1 clones
+alwaysApply: true
+---
+
+# No folder copies of coding projects
+
+- **Never** create a second checkout/copy of an existing project (e.g. `jobhunter-1`, `agy-gateway-copy`, worktree clones under `C:\dev` used as a parallel root).
+- If the project already exists at the expected path (e.g. `C:\dev\jobhunter`), **reuse that folder** — `git pull` / work in place.
+- Do not use `cursorfs-clone`, `move_agent_to_cloned_root`, or clone-into-sibling when a local repo already exists, unless the user explicitly asks for a separate worktree/clone.
+- Prefer `move_agent_to_root` to the **existing** project path over creating a new directory.
