@@ -45,6 +45,9 @@ const config = {
   claudeBinPath: findBinary('CLAUDE_BIN_PATH', ['claude']),
   cursorApiKey: (process.env.CURSOR_API_KEY || process.env.CURSOR_AUTH_TOKEN || '').trim(),
   cursorModel: (process.env.CURSOR_MODEL || 'auto').trim(),
+  // GUI Chromium on the Pi (Outlook/Teams) — not the headless 9222 instance
+  cursorChromeCdpUrl: (process.env.CURSOR_CHROME_CDP_URL || 'http://127.0.0.1:9223').trim(),
+  cursorMcpEnabled: process.env.CURSOR_MCP_ENABLED !== 'false',
   whatsappAllowSelf: process.env.WHATSAPP_ALLOW_SELF !== 'false',
   whatsappAllowGroups: process.env.WHATSAPP_ALLOW_GROUPS === 'true',
   whatsappAllowedNumbers:

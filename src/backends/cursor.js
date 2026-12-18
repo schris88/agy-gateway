@@ -28,20 +28,40 @@ async function startCursorTask(taskState, prompt, options, onProgress, onComplet
     modelId === 'composer-2.5-fast'
       ? { id: 'composer-2.5', params: [{ id: 'fast', value: 'true' }] }
       : { id: modelId };
+
+  // SDK defaults to settingSources: [] — user ~/.cursor/mcp.json is NOT loaded unless opted in.
+  // Inline chrome-devtools against the GUI Chromium CDP (Outlook/Teams live there).
+  const mcpServers = config.cursorMcpEnabled
+    ? {
+        'chrome-devtools': {
+          type: 'stdio',
+          command: 'npx',
+          args: ['-y', 'chrome-devtools-mcp@latest', '--browserUrl', config.cursorChromeCdpUrl],
+        },
+      }
+    : undefined;
+
+  const agentOptions = {
+    apiKey,
+    model,
+    local: {
+      cwd: config.workspaceDir,
+      // Also pick up project/user MCP & rules if present on the Pi
+      settingSources: ['project', 'user'],
+    },
+    ...(mcpServers ? { mcpServers } : {}),
+  };
+
   let agent;
   try {
     if (options.continueConvId) {
-      agent = await Agent.resume(options.continueConvId, {
-        apiKey,
-        model,
-        local: { cwd: config.workspaceDir },
-      });
+      // Inline MCP is not persisted across resume — pass again
+      agent = await Agent.resume(options.continueConvId, agentOptions);
     } else {
-      agent = await Agent.create({
-        apiKey,
-        model,
-        local: { cwd: config.workspaceDir },
-      });
+      agent = await Agent.create(agentOptions);
+    }
+    if (mcpServers) {
+      logger.info(`Cursor MCP enabled: chrome-devtools → ${config.cursorChromeCdpUrl}`);
     }
   } catch (err) {
     const msg = err instanceof CursorAgentError ? err.message : err.message;
