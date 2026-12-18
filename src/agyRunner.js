@@ -213,19 +213,18 @@ function getAllActiveTasks() {
 function describeBackendStatus(jid) {
   const active = resolveBackend(jid);
   const chatOverride = getChatBackend(jid);
-  const backend = getBackend(active);
-  let detail = backend.label;
-  if (backend.kind === 'cli') {
-    detail += ` (${backend.getBin()})`;
-  } else {
-    detail += config.cursorApiKey ? ' (API key set)' : ' (CURSOR_API_KEY missing)';
-  }
+  const backends = listBackends();
+  const activeInfo = backends.find((b) => b.id === active) || null;
+  const detail = activeInfo
+    ? `${activeInfo.label} — ${activeInfo.detail}`
+    : active;
   return {
     active,
     chatOverride,
     envDefault: config.agentBackend,
     detail,
-    backends: listBackends(),
+    ready: activeInfo ? !!activeInfo.ready : false,
+    backends,
   };
 }
 

@@ -105,20 +105,52 @@ function requireDashboardAuth(req, res, next) {
 // ─── API: Status & Active Tasks ───────────────────────────────────────────────
 app.get('/api/status', (req, res) => {
   try {
-    const { getAllActiveTasks } = require('./agyRunner');
+    const { getAllActiveTasks, describeBackendStatus } = require('./agyRunner');
     const tasks = getAllActiveTasks();
     const uptimeMin = Math.round(process.uptime() / 60);
     const totalMem = Math.round(os.totalmem() / (1024 * 1024 * 1024) * 10) / 10;
     const freeMem = Math.round(os.freemem() / (1024 * 1024 * 1024) * 10) / 10;
     const usedMem = Math.round((totalMem - freeMem) * 10) / 10;
+    const selfJid = connectedUser?.id ? jidNormalizedUser(connectedUser.id) : '';
+    const backend = describeBackendStatus(selfJid || 'dashboard@local');
+    const healthy = connectionStatus === 'CONNECTED' && backend.ready;
     res.json({
+      healthy,
       connectionStatus,
-      connectedUser: connectedUser ? { name: connectedUser.name, id: jidNormalizedUser(connectedUser.id) } : null,
+      connectedUser: connectedUser ? { name: connectedUser.name, id: selfJid } : null,
       uptimeMin,
       usedMem,
       totalMem,
-      activeTasks: tasks
+      activeTasks: tasks,
+      backend,
     });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ─── API: Switch agent backend for a chat ─────────────────────────────────────
+app.post('/api/backend', requireDashboardAuth, (req, res) => {
+  try {
+    const { setChatBackend, clearChatBackend, describeBackendStatus, BACKENDS } = require('./agyRunner');
+    const { jid, backend } = req.body || {};
+    if (!jid || typeof jid !== 'string') {
+      return res.status(400).json({ error: 'jid required' });
+    }
+    const normalizedJid = jidNormalizedUser(jid);
+    const value = backend == null ? '' : String(backend).trim().toLowerCase();
+
+    if (!value || value === 'default' || value === 'env' || value === 'clear') {
+      clearChatBackend(normalizedJid);
+    } else if (!BACKENDS.includes(value)) {
+      return res.status(400).json({ error: `Unknown backend "${backend}". Allowed: ${BACKENDS.join(', ')}` });
+    } else {
+      setChatBackend(normalizedJid, value);
+    }
+
+    const status = describeBackendStatus(normalizedJid);
+    logger.info(`Dashboard set backend for ${normalizedJid}: active=${status.active} override=${status.chatOverride || 'none'}`);
+    res.json({ success: true, ...status });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -228,7 +260,19 @@ app.get('/', async (req, res) => {
     .token-btn:hover { background: rgba(255,255,255,0.14); }
     .launch-btn { background: linear-gradient(135deg, #3b82f6, #6366f1); border: none; border-radius: 10px; padding: 10px 20px; color: #fff; font-size: 0.9rem; font-weight: 600; cursor: pointer; transition: opacity 0.2s; }
     .launch-btn:hover { opacity: 0.85; }
-    #launch-status { margin-top: 10px; font-size: 0.85rem; min-height: 20px; }
+    #launch-status, #backend-status { margin-top: 10px; font-size: 0.85rem; min-height: 20px; }
+    .status-badge.warn { background: rgba(245,158,11,0.15); color: var(--yellow); border-color: rgba(245,158,11,0.35); }
+    .status-badge.warn .status-dot { background: var(--yellow); box-shadow: 0 0 8px var(--yellow); }
+    .status-badge.bad { background: rgba(239,68,68,0.15); color: var(--red); border-color: rgba(239,68,68,0.35); }
+    .status-badge.bad .status-dot { background: var(--red); box-shadow: 0 0 8px var(--red); }
+    .backend-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-top: 12px; }
+    .backend-btn { background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 12px; color: var(--text); text-align: left; cursor: pointer; transition: border-color 0.15s, background 0.15s; }
+    .backend-btn:hover { border-color: rgba(96,165,250,0.5); background: rgba(59,130,246,0.08); }
+    .backend-btn.active { border-color: rgba(16,185,129,0.55); background: rgba(16,185,129,0.12); }
+    .backend-btn.unavailable { opacity: 0.55; }
+    .backend-btn .name { font-weight: 700; font-size: 0.95rem; display: block; }
+    .backend-btn .meta { font-size: 0.72rem; color: var(--muted); margin-top: 4px; line-height: 1.35; word-break: break-all; }
+    .backend-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; align-items: center; }
   </style>
 </head>
 <body>
@@ -240,11 +284,12 @@ app.get('/', async (req, res) => {
 
     <div class="card">
       <h2>Connection Status</h2>
-      <div class="status-badge"><div class="status-dot"></div> Connected &amp; Online</div>
+      <div id="health-badge" class="status-badge"><div class="status-dot"></div> <span id="health-label">Connected &amp; Online</span></div>
       <div style="margin-top:15px;">
         <div class="list-item"><span>User Name:</span> <strong>${safeUserName}</strong></div>
         <div class="list-item"><span>User ID:</span> <strong>${safeUserId}</strong></div>
         <div class="list-item"><span>Gateway Mode:</span> <strong>Self-Chat / Daemon</strong></div>
+        <div class="list-item"><span>Healthy:</span> <strong id="healthy-flag">…</strong></div>
       </div>
     </div>
 
@@ -260,12 +305,25 @@ app.get('/', async (req, res) => {
     </div>
 
     <div class="card full-width">
+      <h2>🧰 Agent Backend</h2>
+      <div class="list-item"><span>Active:</span> <strong id="backend-active">…</strong></div>
+      <div class="list-item"><span>Chat override:</span> <strong id="backend-override">…</strong></div>
+      <div class="list-item"><span>Env default:</span> <strong id="backend-env">…</strong></div>
+      <div class="list-item"><span>Detail:</span> <strong id="backend-detail" style="text-align:right;max-width:70%;">…</strong></div>
+      <div id="backend-grid" class="backend-grid"></div>
+      <div class="backend-actions">
+        <button class="token-btn" id="backend-clear-btn">Use env default</button>
+        <span id="backend-status"></span>
+      </div>
+    </div>
+
+    <div class="card full-width">
       <h2>⚡ Active Execution Tasks <span id="task-count" style="color:var(--accent);font-size:0.85rem;"></span></h2>
       <div id="tasks-container"><p class="no-tasks">No tasks running.</p></div>
     </div>
 
     <div class="card full-width">
-      <h2>🚀 Launch New AGY Task</h2>
+      <h2>🚀 Launch New Task</h2>
       <div class="token-row">
         <input type="password" id="api-token" placeholder="Dashboard API Token (DASHBOARD_TOKEN or auth_info_baileys/dashboard_token)" autocomplete="off" />
         <button class="token-btn" id="save-token-btn">Save Token</button>
@@ -309,9 +367,60 @@ app.get('/', async (req, res) => {
       return s < 60 ? s + 's' : Math.floor(s/60) + 'm ' + (s%60) + 's';
     }
 
+    function authHeaders() {
+      return { 'Content-Type': 'application/json', 'X-Dashboard-Token': getSavedToken() };
+    }
+
+    function showAuthHint(el) {
+      el.style.color = '#ef4444';
+      el.textContent = '⚠ Unauthorized: enter your dashboard token above and Save Token.';
+    }
+
+    function renderHealth(data) {
+      const badge = document.getElementById('health-badge');
+      const label = document.getElementById('health-label');
+      const flag = document.getElementById('healthy-flag');
+      const connected = data.connectionStatus === 'CONNECTED';
+      const ready = !!(data.backend && data.backend.ready);
+      const healthy = !!data.healthy;
+      badge.classList.remove('warn', 'bad');
+      if (healthy) {
+        label.textContent = 'Healthy — Connected';
+        flag.textContent = 'Yes';
+      } else if (connected && !ready) {
+        badge.classList.add('warn');
+        label.textContent = 'Connected — Backend not ready';
+        flag.textContent = 'Degraded';
+      } else {
+        badge.classList.add('bad');
+        label.textContent = connected ? 'Connected' : (data.connectionStatus || 'Disconnected');
+        flag.textContent = 'No';
+      }
+    }
+
+    function renderBackend(backend) {
+      if (!backend) return;
+      document.getElementById('backend-active').textContent = backend.active || '—';
+      document.getElementById('backend-override').textContent = backend.chatOverride || 'none';
+      document.getElementById('backend-env').textContent = backend.envDefault || 'agy';
+      document.getElementById('backend-detail').textContent = backend.detail || '—';
+      const grid = document.getElementById('backend-grid');
+      const backends = backend.backends || [];
+      grid.innerHTML = backends.map(b => {
+        const active = b.id === backend.active;
+        const cls = 'backend-btn' + (active ? ' active' : '') + (b.ready ? '' : ' unavailable');
+        return '<button type="button" class="' + cls + '" data-backend="' + escapeHtml(b.id) + '">' +
+          '<span class="name">' + escapeHtml(b.label || b.id) + (active ? ' ✓' : '') + '</span>' +
+          '<div class="meta">' + escapeHtml(b.kind) + ' · ' + (b.ready ? 'ready' : 'unavailable') + '<br>' + escapeHtml(b.detail || '') + '</div>' +
+        '</button>';
+      }).join('');
+    }
+
     async function pollStatus() {
       try {
         const data = await fetch('/api/status').then(r => r.json());
+        renderHealth(data);
+        renderBackend(data.backend);
         const tasks = data.activeTasks || [];
         document.getElementById('task-count').textContent = tasks.length ? '(' + tasks.length + ')' : '';
         const c = document.getElementById('tasks-container');
@@ -322,11 +431,12 @@ app.get('/', async (req, res) => {
             const safePrompt = escapeHtml(t.prompt);
             const safeJid = escapeHtml(t.jid);
             const safeJidLabel = escapeHtml(String(t.jid || '').split('@')[0]);
+            const safeBackend = escapeHtml(t.backendId || '?');
             const safeTool = t.lastStatusText ? '<div class="task-tool">' + escapeHtml(t.lastStatusText.replace(/\\*/g, '')) + '</div>' : '';
             return '<div class="task-item">' +
               '<div class="task-info">' +
                 '<div class="task-prompt" title="' + safePrompt + '">' + (t.isGoal ? '🎯 ' : '') + safePrompt + '</div>' +
-                '<div class="task-meta">⏱ ' + fmt(t.durationMs) + ' &nbsp;|&nbsp; ' + safeJidLabel + '</div>' +
+                '<div class="task-meta">⏱ ' + fmt(t.durationMs) + ' &nbsp;|&nbsp; ' + safeBackend + ' &nbsp;|&nbsp; ' + safeJidLabel + '</div>' +
                 safeTool +
               '</div>' +
               '<button class="cancel-btn" data-jid="' + safeJid + '">✖ Cancel</button>' +
@@ -334,20 +444,57 @@ app.get('/', async (req, res) => {
           }).join('');
         }
         if (data.uptimeMin !== undefined) document.getElementById('uptime').textContent = data.uptimeMin + ' min';
-      } catch(e) {}
+      } catch(e) {
+        const badge = document.getElementById('health-badge');
+        badge.classList.add('bad');
+        document.getElementById('health-label').textContent = 'Status unreachable';
+        document.getElementById('healthy-flag').textContent = 'No';
+      }
+    }
+
+    async function setBackend(backend) {
+      const st = document.getElementById('backend-status');
+      if (!SELF_JID) {
+        st.style.color = '#ef4444';
+        st.textContent = '⚠ No self-chat JID yet.';
+        return;
+      }
+      st.style.color = '#94a3b8';
+      st.textContent = '⏳ Updating backend...';
+      try {
+        const res = await fetch('/api/backend', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({ jid: SELF_JID, backend })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 401) {
+          showAuthHint(st);
+          return;
+        }
+        if (!res.ok || !data.success) {
+          st.style.color = '#ef4444';
+          st.textContent = '⚠ ' + (data.error || 'Failed');
+          return;
+        }
+        st.style.color = '#10b981';
+        st.textContent = backend ? ('✅ Backend set to ' + data.active) : '✅ Using env default';
+        renderBackend(data);
+        setTimeout(() => { st.textContent = ''; }, 4000);
+      } catch (e) {
+        st.style.color = '#ef4444';
+        st.textContent = '⚠ ' + e.message;
+      }
     }
 
     async function cancelTask(jid) {
-      const token = getSavedToken();
       const res = await fetch('/api/task/cancel', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Dashboard-Token': token },
+        headers: authHeaders(),
         body: JSON.stringify({ jid })
       }).catch(() => null);
       if (res && res.status === 401) {
-        const st = document.getElementById('launch-status');
-        st.style.color = '#ef4444';
-        st.textContent = '⚠ Unauthorized: enter your DASHBOARD_TOKEN or auth_info_baileys/dashboard_token above.';
+        showAuthHint(document.getElementById('launch-status'));
       }
       pollStatus();
     }
@@ -357,15 +504,18 @@ app.get('/', async (req, res) => {
       const st = document.getElementById('launch-status');
       const prompt = input.value.trim();
       if (!prompt) return;
-      const token = getSavedToken();
       st.style.color = '#94a3b8'; st.textContent = '⏳ Launching...';
       try {
         const res = await fetch('/api/task/start', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Dashboard-Token': token },
+          headers: authHeaders(),
           body: JSON.stringify({ prompt, jid: SELF_JID })
         });
         const data = await res.json();
+        if (res.status === 401) {
+          showAuthHint(st);
+          return;
+        }
         if (res.ok && data.success) {
           st.style.color = '#10b981'; st.textContent = '✅ Task launched!';
           input.value = '';
@@ -383,6 +533,11 @@ app.get('/', async (req, res) => {
     document.getElementById('save-token-btn').addEventListener('click', saveToken);
     document.getElementById('launch-btn').addEventListener('click', launchTask);
     document.getElementById('launch-prompt').addEventListener('keydown', e => { if (e.key === 'Enter') launchTask(); });
+    document.getElementById('backend-clear-btn').addEventListener('click', () => setBackend(null));
+    document.getElementById('backend-grid').addEventListener('click', e => {
+      const btn = e.target.closest('.backend-btn');
+      if (btn && btn.dataset.backend) setBackend(btn.dataset.backend);
+    });
     document.getElementById('tasks-container').addEventListener('click', e => {
       const btn = e.target.closest('.cancel-btn');
       if (btn && btn.dataset.jid) {

@@ -279,3 +279,64 @@ test('webServer enforces X-Dashboard-Token auth on /api/task/* endpoints', async
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('webServer exposes backend status and allows authenticated backend switch', async () => {
+  const token = getDashboardToken();
+  const jid = '491701234567@s.whatsapp.net';
+  setConnectionStatus('CONNECTED', { name: 'Test', id: jid });
+
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+
+  try {
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const statusRes = await fetch(`${baseUrl}/api/status`);
+    assert.equal(statusRes.status, 200);
+    const status = await statusRes.json();
+    assert.equal(typeof status.healthy, 'boolean');
+    assert.ok(status.backend);
+    assert.ok(Array.isArray(status.backend.backends));
+    assert.ok(status.backend.backends.some((b) => b.id === 'agy' && typeof b.ready === 'boolean'));
+
+    const unauth = await fetch(`${baseUrl}/api/backend`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jid, backend: 'codex' }),
+    });
+    assert.equal(unauth.status, 401);
+
+    const setRes = await fetch(`${baseUrl}/api/backend`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Dashboard-Token': token,
+      },
+      body: JSON.stringify({ jid, backend: 'codex' }),
+    });
+    assert.equal(setRes.status, 200);
+    const setBody = await setRes.json();
+    assert.equal(setBody.success, true);
+    assert.equal(setBody.active, 'codex');
+    assert.equal(setBody.chatOverride, 'codex');
+
+    const clearRes = await fetch(`${baseUrl}/api/backend`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Dashboard-Token': token,
+      },
+      body: JSON.stringify({ jid, backend: null }),
+    });
+    assert.equal(clearRes.status, 200);
+    const clearBody = await clearRes.json();
+    assert.equal(clearBody.success, true);
+    assert.equal(clearBody.chatOverride, null);
+    assert.equal(clearBody.active, config.agentBackend);
+  } finally {
+    setConnectionStatus('DISCONNECTED');
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
